@@ -5,6 +5,7 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include "clock.h"
 
 #include <algorithm>
 #include <cctype>
@@ -30,12 +31,16 @@ SOCKET gSock = INVALID_SOCKET;
 sockaddr_in gAddr{};
 bool gWsa = false;
 bool gCapture = false;
-bool gWaitForBoundRelease = false;
+std::array<bool, 2> gWaitForBoundRelease{};
+int gCaptureSlot = 0;
 bool gCaptureArmed = false;
 ULONGLONG gLastBindAt = 0;
+ULONGLONG gLastEscapeCancelAt = 0;
 void (*gLog)(const char*) = nullptr;
 std::string gIdent;
 bool gAwaitIdent = false;
+aim_assist::MotionProtocol gMotion;
+bool gMotionSetup=false;
 std::string gLastLoggedRx;
 ULONGLONG gLastRxLog = 0;
 // MAKCU binary frame receive state
@@ -44,6 +49,7 @@ uint8_t gFrameCmd = 0;
 uint16_t gFrameLen = 0, gFrameGot = 0;
 uint8_t gFrameBuf[96] = {};
 int gKeyHid = 0;  // HID usage of the last key event from the box
+std::array<bool, 256> gBoxHidDown{};
 ULONGLONG gLastStreamOn = 0;
 bool gStreamLost = false;
 
@@ -128,13 +134,16 @@ void setStatus(const std::string& s) {
 
 void bindKey(int key, int hid, InputSource source);
 
-bool boxInputEnabled() {
-    return gCfg.keySource == InputSource::Box ||
-           (gCfg.keySource == InputSource::Legacy && !gCfg.keyRemote && gCfg.keyFromDevice);
+bool boxInputEnabled(int slot = 0) {
+    const auto b = binding(slot);
+    return bindableKey(b.key) && (b.source == InputSource::Box ||
+           (b.source == InputSource::Legacy && !gCfg.keyRemote && gCfg.keyFromDevice));
 }
 
 void captureBox(int key, int hid) {
-    if (gCapture && gCaptureArmed && gCfg.keyFromDevice && !remoteKeysReady() &&
+    if (gCapture && key == VK_ESCAPE) { cancelCaptureEscape(); return; }
+    if (gCapture && gCaptureArmed && gCfg.keyFromDevice &&
+        (!remoteKeysReady() || (remoteKeysOverLan() && key >= 1 && key <= 5)) &&
         ((key >= 1 && key <= 5) || dma_keyboard::validKey(unsigned(key))))
         bindKey(key, hid, InputSource::Box);
 }
@@ -225,10 +234,11 @@ int vkToHid(int vk) {
 }
 
 void bindKey(int vk, int hid, InputSource source) {
-    gCfg.key = vk;
-    gCfg.keyHid = hid;
-    gCfg.keySource = source;
-    gWaitForBoundRelease = true;
+    if (vk == VK_ESCAPE) { cancelCaptureEscape(); return; }
+    if (!bindableKey(vk)) return;
+    if (gCaptureSlot == 1) gCfg.secondary = {vk, hid, source};
+    else { gCfg.key = vk; gCfg.keyHid = hid; gCfg.keySource = source; }
+    gWaitForBoundRelease[size_t(gCaptureSlot)] = true;
     gCapture = false;
     gLive.note = "bound";
     gLastBindAt = GetTickCount64();
@@ -249,6 +259,9 @@ void handleFrame(uint8_t cmd, const uint8_t* pl, uint16_t len) {
     const uint8_t kind = pl[0], id = pl[1], st = pl[2];
     if (id == 0xFF && st == 0xFF) {
         gStreamLost = true;
+        gBoxHidDown.fill(false);
+        std::fill(std::begin(gBtn), std::end(gBtn), false);
+        gKeyHeld = false;
         tlog("[trg] input stream lost (kind %u)", kind);
         return;
     }
@@ -260,6 +273,7 @@ void handleFrame(uint8_t cmd, const uint8_t* pl, uint16_t len) {
         if (st == 1) captureBox(b, 0);
         tlog("[trg] box button %d %s", b, st ? "down" : "up");
     } else if (kind == 2) {
+        gBoxHidDown[id] = st == 1;
         gKeyHid = id;
         gKeyHeld = st == 1;
         if (st == 1) captureBox(hidToVk(id), id);
@@ -291,6 +305,7 @@ void maskReport(uint8_t m) {
 void textLineDone() {
     if (gRxLine.empty()) return;
     const std::string line = gRxLine;
+    const bool motionReply=gMotion.reply(line,qpcUs());
     gRxLine.clear();
     gLive.lastRx = line;
     const ULONGLONG now = GetTickCount64();
@@ -304,7 +319,7 @@ void textLineDone() {
         gAwaitIdent = false;
         tlog("[trg] box ident: %s", gIdent.c_str());
     }
-    parseLine(line);
+    if(!motionReply)parseLine(line);
 }
 
 // byte stream: text lines AND MAKCU binary frames (DE AD lenLE16 cmd payload)
@@ -481,6 +496,10 @@ std::vector<std::string> portsImpl() {
 }
 
 void closeDevice() {
+    gMotion.reset();gMotionSetup=false;
+    gBoxHidDown.fill(false);
+    std::fill(std::begin(gBtn), std::end(gBtn), false);
+    gKeyHeld = false;
     if (gSerial != INVALID_HANDLE_VALUE) {
         CloseHandle(gSerial);
         gSerial = INVALID_HANDLE_VALUE;
@@ -617,6 +636,13 @@ void load() {
         else if (k == "keyfromlocal") gCfg.keyFromLocal = toBool(v, gCfg.keyFromLocal);
         else if (k == "keyremote") gCfg.keyRemote = toBool(v, gCfg.keyRemote);
         else if (k == "keyhid") gCfg.keyHid = toInt(v, gCfg.keyHid);
+        else if (k == "secondkey") gCfg.secondary.key = toInt(v, 0);
+        else if (k == "secondkeyhid") gCfg.secondary.hid = toInt(v, 0);
+        else if (k == "secondkeysource") {
+            if (v == "main") gCfg.secondary.source = InputSource::MainPc;
+            else if (v == "box") gCfg.secondary.source = InputSource::Box;
+            else gCfg.secondary.source = InputSource::SecondPc;
+        }
         else if (k == "usebinary") gCfg.useBinary = toBool(v, gCfg.useBinary);
         else if (k == "delayms") gCfg.delayMs = toInt(v, gCfg.delayMs);
         else if (k == "radiuspx") gCfg.radiusPx = toInt(v, gCfg.radiusPx);
@@ -640,9 +666,12 @@ void load() {
         else if (k == "autoconnect") gCfg.autoConnect = toBool(v, gCfg.autoConnect);
         else if (k == "moduleopen") gCfg.moduleOpen = toBool(v, gCfg.moduleOpen);
         else if (k == "showdebug") gCfg.showDebug = toBool(v, gCfg.showDebug);
+        else if (k == "showregions") gCfg.showRegions = toBool(v, gCfg.showRegions);
     }
     if (gCfg.delayMs < 0) gCfg.delayMs = 0;
-    if (gCfg.radiusPx < 1) gCfg.radiusPx = 1;
+    if (!bindableKey(gCfg.key)) { gCfg.key = 0; gCfg.keyHid = 0; }
+    if (!bindableKey(gCfg.secondary.key)) gCfg.secondary = {};
+    gCfg.radiusPx = std::clamp(gCfg.radiusPx, 0, 4);
     if (!sawCmdMonitor) gCfg.cmdMonitor = monitorPresetText(gCfg.monitorIdx);
     if (GetFileAttributesA(iniPath().c_str()) == INVALID_FILE_ATTRIBUTES) save();
 }
@@ -666,6 +695,10 @@ void save() {
     f << "keyFromLocal=" << (gCfg.keyFromLocal ? 1 : 0) << "\n";
     f << "keyRemote=" << (gCfg.keyRemote ? 1 : 0) << "\n";
     f << "keyHid=" << gCfg.keyHid << "\n";
+    f << "secondKey=" << gCfg.secondary.key << "\n";
+    f << "secondKeyHid=" << gCfg.secondary.hid << "\n";
+    f << "secondKeySource=" << (gCfg.secondary.source == InputSource::MainPc ? "main" :
+        gCfg.secondary.source == InputSource::Box ? "box" : "second") << "\n";
     f << "useBinary=" << (gCfg.useBinary ? 1 : 0) << "\n";
     f << "delayMs=" << gCfg.delayMs << "\n";
     f << "radiusPx=" << gCfg.radiusPx << "\n";
@@ -689,6 +722,7 @@ void save() {
     f << "autoConnect=" << (gCfg.autoConnect ? 1 : 0) << "\n";
     f << "moduleOpen=" << (gCfg.moduleOpen ? 1 : 0) << "\n";
     f << "showDebug=" << (gCfg.showDebug ? 1 : 0) << "\n";
+    f << "showRegions=" << (gCfg.showRegions ? 1 : 0) << "\n";
 }
 
 int keyToVk(int key) {
@@ -697,15 +731,17 @@ int keyToVk(int key) {
     return dma_keyboard::validKey(unsigned(key)) ? key : 0;
 }
 
+bool (*gLocalKeyReader)(int) = nullptr;
 bool localKeyDown(int key) {
+    if (gLocalKeyReader) return gLocalKeyReader(key);
     const int vk = keyToVk(key);
     return vk && (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
-bool deviceKeyDown(int key) {
+bool deviceKeyDown(int key, int hid, bool primary = false) {
     if (key >= 1 && key <= 5) return gBtn[key];
-    if (gCfg.useBinary) return gKeyHeld && gCfg.keyHid != 0 && gKeyHid == gCfg.keyHid;
-    return gKeyHeld && (gKeyCode == 0 || gKeyCode == key);
+    if (gCfg.useBinary) return hid > 0 && hid < 256 && gBoxHidDown[size_t(hid)];
+    return gKeyHeld && ((primary && gKeyCode == 0) || gKeyCode == key);
 }
 
 void pollKey() {
@@ -713,6 +749,16 @@ void pollKey() {
 }
 
 Config& cfg() { return gCfg; }
+Binding binding(int slot) { return slot == 1 ? gCfg.secondary : Binding{gCfg.key, gCfg.keyHid, gCfg.keySource}; }
+int captureSlot() { return gCapture ? gCaptureSlot : -1; }
+void clearBinding(int slot) {
+    if (slot != 0 && slot != 1) return;
+    if (slot == 1) gCfg.secondary = {};
+    else { gCfg.key = 0; gCfg.keyHid = 0; }
+    gLive.boundHeld[size_t(slot)] = false;
+    if (gCapture && gCaptureSlot == slot) stopCapture();
+    touch();
+}
 Live& live() { return gLive; }
 const std::string& status() { return gStatus; }
 bool connected() { return gSerial != INVALID_HANDLE_VALUE || gSock != INVALID_SOCKET; }
@@ -720,6 +766,61 @@ bool capturing() { return gCapture; }
 void setLog(void (*fn)(const char*)) { gLog = fn; }
 const std::string& ident() { return gIdent; }
 void sendRaw(const std::string& cmd) { if (!cmd.empty()) deviceSend(cmd); }
+bool motionDeviceReady() { return gSerial!=INVALID_HANDLE_VALUE && !gCfg.modeNet && gIdent.find("MAKCU")!=std::string::npos; }
+bool motionSetupAvailable() {
+    // Bare scalar replies can only be attributed with one query owner.
+    // Existing key polling is not paused/modified by the new feature.
+    return motionDeviceReady() && !gCapture && !probing() && !gDownAt &&
+        !(boxInputEnabled() && !gCfg.cmdKeyPoll.empty());
+}
+const aim_assist::MotionProtocol& motionFeedback(){return gMotion;}
+bool motionPhysicalBusy(){
+    return std::any_of(std::begin(gBtn),std::end(gBtn),[](bool b){return b;}) ||
+        std::any_of(gBoxHidDown.begin(),gBoxHidDown.end(),[](bool b){return b;});
+}
+bool beginMotionSetup(){
+    if(!motionSetupAvailable())return false;
+    gMotion.begin();gMotionSetup=true;return true;
+}
+bool beginMotionRestore(){
+    return motionSetupAvailable() && gMotion.beginRestore();
+}
+void endMotionSetup(bool measured){
+    if(measured && gMotionSetup && !gMotion.fault){gMotion.verified=true;gMotionSetup=false;}
+    else {gMotion.cancel();gMotionSetup=false;}
+}
+void serviceMotion(){
+    if(!motionDeviceReady()){gMotion.reset();gMotionSetup=false;return;}
+    if(!motionSetupAvailable())return; // Existing clicks retain priority.
+    if(gMotion.queryDue(qpcUs()) && !deviceSend(gMotion.queryCommand()))gMotion.fail("MAKCU query write failed");
+}
+void completeMotionInterval(uint64_t now,bool isolatedResponse){gMotion.intervalCompleted(now,isolatedResponse);}
+void pauseMotionOutput(const char* reason){gMotion.pause(reason);}
+bool resumeMotionOutput(){
+    if(!motionSetupAvailable() || !gMotion.resume())return false;
+    serviceMotion();return true; // Read-only positive control; never a movement.
+}
+bool calibrationMove(int dx,int dy,uint64_t deadlineUs,bool scoped){
+    const int limit=scoped?aim_assist::kScopedCommandLimit:aim_assist::kLegacyCommandLimit;
+    if(!gMotionSetup || !motionSetupAvailable() || !gMotion.idleFresh(qpcUs()) || qpcUs()>deadlineUs ||
+       (!dx&&!dy)||dx<-limit||dx>limit||dy<-limit||dy>limit||(dx&&dy))return false;
+    char command[64];std::snprintf(command,sizeof command,gMotion.cameraOnly?"km.move(%d,%d)":"km.move_now(%d,%d)",dx,dy);
+    if(!deviceSend(command)){gMotion.fail("Calibration write failed");return false;}
+    gMotion.moved(true);return true;
+}
+bool moveRelative(int dx, int dy, uint64_t deadlineUs, bool verifiedImmediate) {
+    if (!verifiedImmediate || !connected() || (!dx && !dy) || dx < -127 || dx > 127 || dy < -127 || dy > 127 ||
+        qpcUs()>deadlineUs || gCapture || gDownAt) return false;
+    if(!gCfg.modeNet && (!motionDeviceReady() || !gMotion.verified || !gMotion.idleFresh(qpcUs())))return false;
+    // Existing click/up processing runs first. No second writer, device queue,
+    // km.silent, locks, masks or button state mutations are introduced here.
+    char command[64];
+    std::snprintf(command,sizeof command,!gCfg.modeNet&&gMotion.cameraOnly?"km.move(%d,%d)":"km.move_now(%d,%d)",dx,dy);
+    const bool sent=deviceSend(command);
+    if(!sent&&!gCfg.modeNet)gMotion.fail("MAKCU movement write failed");
+    if(sent&&!gCfg.modeNet)gMotion.moved();
+    return sent;
+}
 int monitorPresetCount() { return 7; }
 const char* monitorPresetText(int i) {
     static const char* const t[7] = {"km.monitor(1,0,0)", "km.monitor(2,0,0)", "km.monitor(3,0,0)", "km.monitor(4,0,0)",
@@ -743,12 +844,21 @@ void monitorPreset(int i) {
     tlog("[trg] sent monitor: %s", gCfg.cmdMonitor.c_str());
 }
 bool justBound() { return gLastBindAt != 0 && GetTickCount64() - gLastBindAt < 450; }
-void startCapture() {
+void startCapture(int slot) {
+    if (slot != 0 && slot != 1) return;
+    gCaptureSlot = slot;
     gCapture = true;
     gCaptureArmed = false;
     gLive.note = "press a key or mouse button on either PC";
 }
-void stopCapture() { gCapture = false; gLive.note.clear(); }
+void stopCapture() { gCapture = false; gWaitForBoundRelease.fill(true); gLive.note.clear(); }
+bool cancelCaptureEscape() {
+    const auto now = GetTickCount64();
+    if (!gCapture && (!gLastEscapeCancelAt || now - gLastEscapeCancelAt >= 450)) return false;
+    gLastEscapeCancelAt = now;
+    stopCapture();
+    return true;
+}
 void touch() { gDirty = true; gDirtyAt = GetTickCount64(); }
 std::vector<std::string> listPorts() { return portsImpl(); }
 void connectDevice() { openDevice(); }
@@ -768,12 +878,15 @@ namespace {
 
 dma_keyboard::Sample (*gRemoteKeys)() = nullptr;
 dma_keyboard::Sample gRemote;
+dma_keyboard::Sample gPreviousRemote;
 dma_keyboard::Bitmap gRemoteInitiallyDown;
 ULONGLONG gRemoteAt = 0;
+bool gRemoteInputNeeded = false;
 
-bool usesRemote() {
-    return gCfg.keySource == InputSource::MainPc ||
-           (gCfg.keySource == InputSource::Legacy && gCfg.keyRemote);
+bool usesRemote(int slot) {
+    const auto b = binding(slot);
+    return bindableKey(b.key) && (b.source == InputSource::MainPc ||
+           (b.source == InputSource::Legacy && gCfg.keyRemote));
 }
 
 bool remoteDown(int key) {
@@ -786,8 +899,14 @@ bool remoteInitiallyDown(int key) {
     return vk && dma_keyboard::down(gRemoteInitiallyDown, unsigned(vk));
 }
 
+bool remotePressed(int key) {
+    const int vk = keyToVk(key);
+    return vk && dma_keyboard::edgesSince(gPreviousRemote, gRemote, unsigned(vk)).pressed;
+}
+
 void sampleRemote(ULONGLONG now) {
-    if (!gRemoteKeys || (!gCapture && !usesRemote())) {
+    gPreviousRemote = gRemote;
+    if (!gRemoteKeys || (!gRemoteInputNeeded && !gCapture && !usesRemote(0) && !usesRemote(1))) {
         gRemote = {};
         gRemoteAt = 0;
         return;
@@ -795,12 +914,20 @@ void sampleRemote(ULONGLONG now) {
     if (gRemoteAt && now - gRemoteAt < 8) return;
     gRemoteAt = now;
     const auto current = gRemoteKeys();
-    if (current.pid != gRemote.pid) {
+    if (current.pid != gRemote.pid || current.transport != gRemote.transport) {
         gRemoteInitiallyDown = current.bits;
-        tlog("[trg] PCIe keyboard %s", current.pid ? "connected" : "disconnected");
+        const auto transport = current.pid ? current.transport : gRemote.transport;
+        tlog("[trg] %s keyboard %s", transport == dma_keyboard::Transport::Lan ? "LAN" : "PCIe",
+             current.pid ? "connected" : "disconnected");
     } else {
         for (size_t i = 0; i < current.bits.size(); ++i)
             gRemoteInitiallyDown[i] &= current.bits[i];
+        if (current.transport == dma_keyboard::Transport::Lan) {
+            for (unsigned vk = 8; vk < 255; ++vk) {
+                if (dma_keyboard::down(gRemoteInitiallyDown, vk) && dma_keyboard::edgesSince(gRemote, current, vk).released)
+                    gRemoteInitiallyDown[vk / 4] &= uint8_t(~(1u << (2 * (vk % 4))));
+            }
+        }
     }
     gRemote = current;
 }
@@ -816,64 +943,95 @@ int firstBinding(IsDown down) {
 
 bool captureInputs() {
     if (!gCapture) return false;
+    if (localKeyDown(VK_ESCAPE) || remoteDown(VK_ESCAPE) || remotePressed(VK_ESCAPE)) {
+        cancelCaptureEscape();
+        return true;
+    }
     const int local = firstBinding(localKeyDown);
     if (!gCaptureArmed) {
         const int remote = firstBinding(remoteDown);
-        const bool boxHeld = connected() && gCfg.keyFromDevice && !gRemote.pid &&
-            (gKeyHeld || std::any_of(std::begin(gBtn) + 1, std::end(gBtn), [](bool held) { return held; }));
+        const bool boxHeld = connected() && gCfg.keyFromDevice && (!gRemote.pid || remoteKeysOverLan()) &&
+            ((!gRemote.pid && gKeyHeld) || std::any_of(std::begin(gBtn) + 1, std::end(gBtn), [](bool held) { return held; }));
         gCaptureArmed = !local && !remote && !boxHeld;
     } else if (local) {
         bindKey(local, vkToHid(local), InputSource::SecondPc);
     } else {
         const int remote = firstBinding([](int key) {
-            return remoteDown(key) && !remoteInitiallyDown(key);
+            return (remoteDown(key) || remotePressed(key)) && !remoteInitiallyDown(key);
         });
         if (remote) bindKey(remote, vkToHid(remote), InputSource::MainPc);
     }
     return true;
 }
 
-bool remoteMouseSettling(ULONGLONG now) {
-    return usesRemote() && gCfg.key >= 1 && gCfg.key <= 5 &&
+bool remoteMouseSettling(ULONGLONG now, int slot) {
+    // Only the left-button binding can be fed back by our synthetic left click.
+    return usesRemote(slot) && binding(slot).key == 1 &&
            (gDownAt || (gOutputReleasedAt && now - gOutputReleasedAt < 40));
 }
 
-bool boundDown() {
-    if (usesRemote()) return remoteDown(gCfg.key) && !remoteInitiallyDown(gCfg.key);
-    if (gCfg.keySource == InputSource::SecondPc) return localKeyDown(gCfg.key);
-    return (gCfg.keySource == InputSource::Legacy && gCfg.keyFromLocal && localKeyDown(gCfg.key)) ||
-           (connected() && boxInputEnabled() && deviceKeyDown(gCfg.key));
+bool remoteMouseSettling(ULONGLONG now) {
+    bool any = false;
+    for (int slot = 0; slot < 2; ++slot) {
+        if (!gLive.boundHeld[size_t(slot)]) continue;
+        if (!remoteMouseSettling(now, slot)) return false;
+        any = true;
+    }
+    return any;
+}
+
+bool boundDown(int slot) {
+    const auto b = binding(slot);
+    if (!bindableKey(b.key)) return false;
+    if (usesRemote(slot)) return remoteDown(b.key) && !remoteInitiallyDown(b.key);
+    if (b.source == InputSource::SecondPc) return localKeyDown(b.key);
+    return (b.source == InputSource::Legacy && gCfg.keyFromLocal && localKeyDown(b.key)) ||
+           (connected() && boxInputEnabled(slot) && deviceKeyDown(b.key, b.hid, slot == 0));
 }
 
 }  // namespace
 
 void setRemoteKeys(dma_keyboard::Sample (*fn)()) { gRemoteKeys = fn; }
+void setRemoteInputNeeded(bool needed) { gRemoteInputNeeded = needed; }
+dma_keyboard::Sample remoteSample() { return gRemote; }
+void setLocalKeyReader(bool (*fn)(int)) { gLocalKeyReader = fn; }
 
 void pollInputs() {
     const ULONGLONG now = GetTickCount64();
-    const bool settling = remoteMouseSettling(now);
-    if (!settling) sampleRemote(now);
+    sampleRemote(now);
     if (captureInputs()) {
         gLive.keyHeld = false;
+        gLive.boundHeld.fill(false);
         return;
     }
-    const bool held = settling ? gRemote.pid && gLive.keyHeld : boundDown();
-    if (gWaitForBoundRelease && !held) gWaitForBoundRelease = false;
-    const bool activated = held && !gWaitForBoundRelease;
+    for (int slot = 0; slot < 2; ++slot) {
+        const bool rawHeld = boundDown(slot);
+        const bool held = remoteMouseSettling(now, slot) ? gRemote.pid && gLive.boundHeld[size_t(slot)] : rawHeld;
+        if (gWaitForBoundRelease[size_t(slot)]) {
+            const int vk = usesRemote(slot) ? keyToVk(binding(slot).key) : 0;
+            if (!rawHeld || (vk && dma_keyboard::edgesSince(gPreviousRemote, gRemote, unsigned(vk)).released))
+                gWaitForBoundRelease[size_t(slot)] = false;
+        }
+        gLive.boundHeld[size_t(slot)] = held && !gWaitForBoundRelease[size_t(slot)];
+    }
+    const bool activated = gLive.boundHeld[0] || gLive.boundHeld[1];
     if (activated && !gLive.keyHeld) {
         ++gLive.keyPresses;
-        tlog("[trg] %s key=%d total=%llu", keySourceLabel(), gCfg.key,
+        const int slot = gLive.boundHeld[0] ? 0 : 1;
+        tlog("[trg] %s bind=%d key=%d total=%llu", keySourceLabel(slot), slot + 1, binding(slot).key,
              static_cast<unsigned long long>(gLive.keyPresses));
     }
     gLive.keyHeld = activated;
 }
 
 bool remoteKeysReady() { return gRemote.pid != 0; }
+bool remoteKeysOverLan() { return remoteKeysReady() && gRemote.transport == dma_keyboard::Transport::Lan; }
+void resetRemoteInput() { gPreviousRemote = {}; gRemote = {}; gRemoteInitiallyDown = {}; gRemoteAt = 0; }
 
-const char* keySourceLabel() {
-    if (usesRemote()) return "Main PC";
-    if (gCfg.keySource == InputSource::SecondPc) return "Second PC";
-    if (gCfg.keySource == InputSource::Box) return "Box";
+const char* keySourceLabel(int slot) {
+    if (usesRemote(slot)) return remoteKeysOverLan() ? "Main PC (LAN)" : "Main PC";
+    if (binding(slot).source == InputSource::SecondPc) return "Second PC";
+    if (binding(slot).source == InputSource::Box) return "Box";
     return "Local / box";
 }
 
@@ -933,6 +1091,10 @@ void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionR
     gLive.px = best ? std::sqrt(match.distanceSq) : 0.f;
     gLive.dist = best ? best->dist : 0.f;
     gLive.heldMs = 0;
+    gLive.regionCount = 0;
+    for (const auto& candidate : cands)
+        if (candidate.regionSize >= 3 && candidate.bone >= 0 && candidate.bone < 16 &&
+            (gCfg.hitMask & (1u << candidate.bone))) ++gLive.regionCount;
     if (!connected()) {
         gHaveArmed = false;
         gArmedId = 0;
@@ -953,11 +1115,12 @@ void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionR
     }
     if (!probing() && gCfg.useBinary && !gCfg.modeNet && (gStreamLost || now - gLastStreamOn > 10000)) sendStreams();
 
-    if (gDownAt && now - gDownAt >= (ULONGLONG)std::max(2, gCfg.clickMs)) {
+    const bool active = gCfg.enabled && best && gLive.keyHeld;
+    if (gDownAt && (!active || now - gDownAt >= (ULONGLONG)std::max(2, gCfg.clickMs))) {
         if (!finishClick(now)) gDownAt = now;  // Retry after the configured button interval.
     }
 
-    if (!gCfg.enabled || !best || !gLive.keyHeld) {
+    if (!active) {
         gHaveArmed = false;
         gArmedId = 0;
         return;
@@ -969,6 +1132,8 @@ void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionR
     }
     gLive.heldMs = int(now - gArmedAt);
     if (gDownAt || remoteMouseSettling(now)) return;
+    // Ensure the device receives a distinct button-up interval between clicks.
+    if (gOutputReleasedAt && now - gOutputReleasedAt < 2) return;
     if (now - gArmedAt < (ULONGLONG)gCfg.delayMs) return;
     if (gLastShot && now - gLastShot < (ULONGLONG)std::max(1, gCfg.refireMs)) return;
     gLastShot = now;

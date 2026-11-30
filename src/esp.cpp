@@ -17,6 +17,7 @@
 #include <csignal>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <share.h>
 #include <memory>
@@ -36,9 +37,14 @@
 #include "esp_launcher.h"
 #include "image.h"
 #include "friends.h"
+#include "lan_keyboard.h"
 #include "loot.h"
+#include "overlay_motion.h"
+#include "player_identity.h"
+#include "player_roster.h"
 #include "mapdl.h"
 #include "trigger.h"
+#include "trigger_geometry.h"
 #include "process.h"
 #include "radar.h"
 #include "webmap.h"
@@ -72,7 +78,7 @@ struct Ent {
 struct Skeleton {
     POINT pt[DJ_Count];
     bool ok[DJ_Count];
-    int headRadius;
+    trigger_geometry::Disc head;
 };
 
 struct StickJoint {
@@ -114,10 +120,13 @@ struct Box {
     Skeleton skel;
     int kind = 0;
     uint64_t id = 0;
+    int health = player_health::unknown;
 };
 
 std::unique_ptr<Process> gProc;
 EspSettings gSettings;
+std::atomic<bool> gClutchBones{false};
+std::atomic<int> gAssistBoneRange{0};
 bool gDma = false;
 bool gFull = false;
 bool gForceGdi = false;
@@ -126,7 +135,9 @@ std::unique_ptr<GpuRenderer> gGpu;
 int gGpuFails = 0;
 HWND gOverlay = nullptr, gGame = nullptr;
 RECT gView{};
+RECT gOutputView{};
 std::vector<Box> gBoxes;
+std::vector<trigger::Cand> gDzTriggerRegions;
 int gFps = 0;
 #ifndef HIRSCHGANGWARE_NO_DIAG
 std::atomic<double> gReadAvgMs{0}, gReadMaxMs{0};
@@ -145,6 +156,7 @@ std::unordered_map<uint64_t, Vec3> gDzEntVel;
 std::unordered_map<uint64_t, uint64_t> gDzEntPosUs;
 std::unordered_map<uint64_t, std::pair<float, float>> gDzEntFwd;
 std::unordered_map<uint64_t, uint32_t> gDzWebTrackIds;
+std::unordered_map<uint64_t, uint32_t> gDzWebTrackNetIds;
 uint32_t gDzNextWebTrackId = 0;
 std::unordered_map<uint64_t, std::string> gDzEntName;
 std::unordered_map<uint64_t, uint64_t> gDzLootVs;
@@ -177,6 +189,7 @@ struct DzBoneChain {
 std::unordered_map<uint64_t, DzBoneChain> gDzEntChain;
 std::unordered_map<uint64_t, std::array<Vec3, DJ_Count>> gDzEntJointOfs;
 std::unordered_map<uint64_t, uint64_t> gDzEntReadUs, gDzEntBoneUs;
+std::unordered_map<uint64_t, uint64_t> gDzEntJointUs;
 std::unordered_map<uint64_t, bool> gDzEntDead;
 Vec3 gDzOmega{}, gDzVel{};
 
@@ -184,6 +197,7 @@ struct DzLootItem {
     Vec3 pos;
     std::string name;
     int cat = LC_Other;
+    bool mapOnly = false;
 };
 struct DzSnap {
     std::string mapId;
@@ -194,6 +208,8 @@ struct DzSnap {
     Vec3 me{};
     std::string meName;
     std::string meHeld;
+    int meHealth = player_health::unknown;
+    player_health::Status healthStatus = player_health::Status::Off;
     struct E {
         int kind;
         uint64_t ptr = 0;
@@ -202,15 +218,20 @@ struct DzSnap {
         uint32_t webTrackId = 0;
         Vec3 vel{};
         uint64_t posUs = 0;
+        uint64_t rootUs = 0;
         std::string name;
         std::string held;
+        int health = player_health::unknown;
         bool hasBones = false;
+        uint64_t jointsUs = 0;
         Vec3 joints[DJ_Count];
     };
     std::vector<E> ents;
     std::shared_ptr<const std::vector<DzLootItem>> loot;
     std::shared_ptr<const std::vector<radar_event::Marker>> events;
     uint64_t eventRevision = 0;
+    std::shared_ptr<const radar_corpse::Markers> corpses;
+    uint64_t corpseMapRevision = 0;
     std::shared_ptr<const std::vector<std::string>> online;
     size_t slots = 0, targets = 0, lootSlots = 0;
     int dead = 0;
@@ -230,8 +251,14 @@ std::shared_ptr<const std::vector<radar_event::Marker>> gDzLootEvents, gDzVisibl
 uint64_t gDzLootWorld = 0, gDzLootEventRevision = 0, gDzLootEventAt = 0;
 std::vector<uint64_t> gDzEventSlots;
 uint64_t gDzEventSlotsWorld = 0, gDzEventSlotsAt = 0;
-std::atomic<uint64_t> gDzEventRevision{1};
-std::atomic<bool> gDzReadEvents{false}, gDzReadWebHeld{false};
+std::atomic<uint64_t> gDzEventRevision{1}, gDzCorpseMapRevision{1};
+radar_corpse::Tracker gDzCorpseTracker;
+std::shared_ptr<const radar_corpse::Markers> gDzVisibleCorpses;
+std::atomic<bool> gDzReadEvents{false}, gDzReadWebHeld{false}, gDzReadHealth{false};
+std::atomic<bool> gDzReadStashLoot{false};
+std::atomic<bool> gDzReadCoveredVehicles{false};
+std::atomic<bool> gDzReadHighValues{false};
+std::atomic<unsigned> gDzLootInterval{0};
 // 0 = off; positive values cap independent trigger bone reads in meters.
 std::atomic<int> gDzTriggerBoneRange{0};
 size_t gDzLootSlotsPub = 0;
@@ -259,6 +286,7 @@ struct RadarPt {
     const std::string* name;
     float fwdX = 0, fwdZ = 0;
     const std::string* held = nullptr;
+    int health = player_health::unknown;
 };
 DzSnap gDzRadarSnap;
 struct DzRadar {
@@ -399,6 +427,7 @@ bool placeOverlay() {
     ClientToScreen(gGame, &tl);
     SetWindowPos(gOverlay, HWND_TOPMOST, tl.x, tl.y, rc.right, rc.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     gView = {0, 0, rc.right, rc.bottom};
+    gOutputView = gView;
     return true;
 }
 
@@ -406,10 +435,13 @@ bool placeDmaView() {
     RECT rc{};
     if (!GetClientRect(gOverlay, &rc) || rc.right <= 0 || rc.bottom <= 0) {
         gView = {};
+        gOutputView = {};
         return false;
     }
-    // The fuser combines full video frames. The lens does not resize the output.
-    gView = rc;
+    gOutputView = rc;
+    // All projected geometry uses this same video viewport. The lens and the
+    // physical overlay window keep their original sizes.
+    gView = gSettings.fullscreen ? overlay_viewport::projectInto(rc, gSettings.videoAlignment) : rc;
     return true;
 }
 
@@ -525,7 +557,7 @@ constexpr uint32_t kNcRoster = 0x18;
 constexpr uint32_t kIdName = 0xF8;
 constexpr uint32_t kIdNetId = 0x30, kEntNetId = 0x684;
 constexpr int kMaxRoster = 256;
-constexpr ULONGLONG kRosterMs = 2000;
+constexpr ULONGLONG kRosterMs = 500;
 constexpr uint32_t kLocalLink = 0x29B0, kLocalDeref = 0x8, kLocalAdj = 0xA8;
 constexpr uint32_t kFlags = 0x150;
 constexpr uint32_t kIsDead = 0x156;
@@ -624,7 +656,11 @@ bool dzIsRare(const std::string& name) {
     return false;
 }
 
-int dzLootCategory(int vtCat, const std::string& name) { return dzIsRare(name) ? LC_Rare : loot::classify(vtCat, name); }
+int dzLootCategory(int vtCat, const std::string& name) {
+    const auto category = loot::classify(vtCat, name);
+    return category != loot::CoveredVehicle && category != loot::HighValue &&
+        !loot::shown(loot::kStashLoot, category) && dzIsRare(name) ? LC_Rare : category;
+}
 
 std::string dzPretty(int kind, const std::string& raw) {
     static const std::pair<const char*, const char*> kAnimals[] = {
@@ -851,7 +887,10 @@ void dzDetectMap(uint64_t world) {
     }
 #endif
     std::lock_guard<std::mutex> lk(gDzMapMx);
-    if (gDzMapSeenWorld == world && gDzMapSeen != id) ++gDzEventRevision;
+    if (gDzMapSeenWorld == world && gDzMapSeen != id) {
+        ++gDzEventRevision;
+        ++gDzCorpseMapRevision;
+    }
     gDzMapSeen = id;
     gDzMapSeenWorld = world;
     if (id != last) {
@@ -866,9 +905,12 @@ struct DzCamShare {
     uint64_t tUs = 0;
     uint64_t tChangeUs = 0;
     Vec3 omega{}, vel{};
+    uint64_t source = 0;
 };
 std::mutex gDzCamMx;
 DzCamShare gDzCamShare;
+dayz_camera::VisualProjection gDzVisualProjection;
+double gDzAssistDrawRadiusPx=0;
 
 bool dzMaybeVisible(const dz::Cam& c, const Vec3& feet) {
     constexpr float kR = 1.5f;
@@ -904,6 +946,8 @@ bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Proc
         ofs[b] = {j[b].x - tf[9], j[b].y - tf[10], j[b].z - tf[11]};
     }
     e.hasBones = true;
+    e.jointsUs = qpcUs();
+    gDzEntJointUs[e.ptr] = e.jointsUs;
     gDzEntJointOfs[e.ptr] = ofs;
     return true;
 }
@@ -1107,12 +1151,20 @@ void scanDayz(DzSnap& out, const char*& stage) {
         std::vector<Process::ReadReq> wreq = {{base + gDzWorldRva, &world, 8}};
         gProc->readMany(wreq);
         stage = "World pointer unreadable or null (in game?)";
-        if (!wreq[0].ok || !dz::heapPtr(world)) { gDzWorld = 0; return; }
+        if (!wreq[0].ok || !dz::heapPtr(world)) {
+            if (wreq[0].ok) gDzCorpseTracker.clear();
+            gDzWorld = 0;
+            return;
+        }
         static uint64_t namesWorld = 0;
         if (world != namesWorld) {
             namesWorld = world;
             gDzMeName.clear();
             gDzRoster.clear();
+            gDzRosterTick = 0;
+            gDzEntName.clear();
+            gDzWebTrackIds.clear();
+            gDzWebTrackNetIds.clear();
             gDzOnline.reset();
             gDzEntNetId.clear();
             gDzServerTick = 0;
@@ -1160,11 +1212,13 @@ void scanDayz(DzSnap& out, const char*& stage) {
     const uint64_t local = dz::heapPtr(localInner) ? localInner - dz::kLocalAdj : 0;
 
     std::vector<uint64_t> ents;
+    std::unordered_set<uint64_t> uniqueEntities;
     for (uint64_t s : slots)
-        if (dz::heapPtr(s) && s != local) ents.push_back(s);
+        if (dz::heapPtr(s) && s != local && uniqueEntities.insert(s).second) ents.push_back(s);
     if (local) ents.push_back(local);
     out.slots = ents.size();
-    if (gDzReadEvents.load(std::memory_order_relaxed)) {
+    if (gDzReadEvents.load(std::memory_order_relaxed) || gDzReadStashLoot.load(std::memory_order_relaxed) ||
+        gDzReadCoveredVehicles.load(std::memory_order_relaxed) || gDzReadHighValues.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(gDzLootMx);
         if (gDzEventSlotsWorld != world || now - gDzEventSlotsAt >= 300) {
             gDzEventSlots = ents;
@@ -1181,7 +1235,6 @@ void scanDayz(DzSnap& out, const char*& stage) {
     const bool posSweep = now - gDzPosSweepTick >= 10000;
     if (posSweep) {
         gDzEntName.clear();
-        gDzEntNetId.clear();
         gDzPosSweepTick = now;
     }
 
@@ -1225,7 +1278,9 @@ void scanDayz(DzSnap& out, const char*& stage) {
         prune(gDzEntPosUs);
         prune(gDzEntFwd);
         prune(gDzWebTrackIds);
+        prune(gDzWebTrackNetIds);
         prune(gDzEntJointOfs);
+        prune(gDzEntJointUs);
         prune(gDzEntReadUs);
         prune(gDzEntBoneUs);
         prune(gDzEntDead);
@@ -1302,8 +1357,10 @@ void scanDayz(DzSnap& out, const char*& stage) {
     }
 
     const int triggerBoneRange = gDzTriggerBoneRange.load(std::memory_order_relaxed);
-    const bool wantBones = gSettings.skeleton || triggerBoneRange > 0;
-    const float boneRange = float(gSettings.skeleton ? gSettings.dzRange : std::min(gSettings.dzRange, triggerBoneRange));
+    const int assistBoneRange = gAssistBoneRange.load(std::memory_order_relaxed);
+    const bool overlayBones = gSettings.skeleton || gClutchBones.load(std::memory_order_relaxed);
+    const bool wantBones = overlayBones || triggerBoneRange > 0 || assistBoneRange > 0;
+    const float boneRange = float(overlayBones ? gSettings.dzRange : std::min(gSettings.dzRange, std::max(triggerBoneRange,assistBoneRange)));
     struct BoneRead {
         size_t ti, req;
         uint64_t arr, arrNow = 0;
@@ -1319,6 +1376,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
             if (pit == gDzEntPos.end()) continue;
             const Vec3& p = pit->second;
             const float d = camDist(p);
+            // Clutch alone needs human bones, never extra infected bone reads.
+            if (targets[i].kind == 2 && !gSettings.skeleton && (triggerBoneRange <= 0 || d > float(triggerBoneRange) + 10.f)) continue;
             if (d > boneRange + 10.f) continue;
             if (camFresh && !dzMaybeVisible(cs.c, p)) continue;
             wantSkel[i] = 1;
@@ -1353,7 +1412,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
         const auto oldT = gDzEntPosUs.find(ptr);
         if (oldP != gDzEntPos.end() && oldT != gDzEntPosUs.end()) {
             if (np.x == oldP->second.x && np.y == oldP->second.y && np.z == oldP->second.z) {
-                if (posNowUs - oldT->second > 60000) gDzEntVel.erase(ptr);
+                if (posNowUs - oldT->second > 150000) gDzEntVel.erase(ptr);
                 continue;
             }
             const double dt = double(posNowUs - oldT->second) / 1e6;
@@ -1382,6 +1441,9 @@ void scanDayz(DzSnap& out, const char*& stage) {
     std::vector<size_t> needNameIdx;
     std::vector<uint64_t> needNamePtr;
 
+    const uint64_t deathTick = GetTickCount64();
+    out.corpseMapRevision = gDzCorpseMapRevision.load(std::memory_order_relaxed);
+    gDzCorpseTracker.begin(world, out.corpseMapRevision, deathTick);
     int dead = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
         const uint64_t ptr = targets[i].ptr;
@@ -1392,7 +1454,15 @@ void scanDayz(DzSnap& out, const char*& stage) {
             gDzEntDead[ptr] = isDead;
             uint64_t vs = 0;
             std::memcpy(&vs, &flags[i][dz::kVisualState - dz::kFlags], 8);
-            if (dz::heapPtr(vs) && !isDead) gDzEntVs[ptr] = vs;
+            bool needDeathPosition = false;
+            if (isLocal || targets[i].kind == 1) {
+                std::optional<radar_event::Point> deathPosition;
+                const auto previousVs = gDzEntVs.find(ptr);
+                if (isDead && tfOk[i] && previousVs != gDzEntVs.end() && previousVs->second == vs)
+                    deathPosition = radar_event::Point{tfs[i][9], tfs[i][11]};
+                needDeathPosition = gDzCorpseTracker.observe(ptr, isDead, deathPosition, deathTick);
+            }
+            if (dz::heapPtr(vs) && (!isDead || needDeathPosition)) gDzEntVs[ptr] = vs;
         } else {
             const auto dit = gDzEntDead.find(ptr);
             if (dit == gDzEntDead.end()) continue;
@@ -1422,8 +1492,12 @@ void scanDayz(DzSnap& out, const char*& stage) {
             if (vIt != gDzEntVel.end()) ee.vel = vIt->second;
             const auto tIt = gDzEntPosUs.find(ptr);
             ee.posUs = tIt != gDzEntPosUs.end() ? tIt->second : posNowUs;
+            const auto rootRead = gDzEntReadUs.find(ptr);
+            if (rootRead != gDzEntReadUs.end()) ee.rootUs = rootRead->second;
             const auto nIt = gDzEntName.find(ptr);
-            if (nIt != gDzEntName.end()) {
+            if (ee.kind == 1) {
+                // A character/model name is not a player's network identity.
+            } else if (nIt != gDzEntName.end()) {
                 ee.name = nIt->second;
             } else if (ee.kind != 2) {
                 needNameIdx.push_back(out.ents.size());
@@ -1434,6 +1508,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
         }
     }
     out.dead = dead;
+    out.corpses = gDzCorpseTracker.snapshot();
 
     for (BoneRead& br : boneReads) {
         const uint64_t ptr = targets[br.ti].ptr;
@@ -1468,6 +1543,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
             for (int b = 0; b < DJ_Count; ++b)
                 e.joints[b] = {e.feet.x + oit->second[b].x, e.feet.y + oit->second[b].y, e.feet.z + oit->second[b].z};
             e.hasBones = true;
+            const auto stamp = gDzEntJointUs.find(e.ptr);
+            if (stamp != gDzEntJointUs.end()) e.jointsUs = stamp->second;
         }
     }
 
@@ -1494,7 +1571,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
     }
 #endif
 
-    constexpr size_t kPName = 48;
+    constexpr size_t kPName = 80;
     auto cleanName = [](const uint8_t* raw, size_t cap) -> std::string {
         const char* t = reinterpret_cast<const char*>(raw);
         size_t n = 0;
@@ -1613,25 +1690,36 @@ void scanDayz(DzSnap& out, const char*& stage) {
             if (!gDzOnline || *gDzOnline != *names) gDzOnline = std::move(names);
         }
     }
-    if (!gDzRoster.empty()) {
+    std::unordered_map<uint64_t, std::string> resolvedNames;
+    {
         std::vector<size_t> needId;
         for (size_t k = 0; k < out.ents.size(); ++k)
-            if (out.ents[k].kind == 1 && !gDzEntNetId.count(out.ents[k].ptr)) needId.push_back(k);
+            if (out.ents[k].kind == 1) needId.push_back(k);
+        std::unordered_map<uint64_t, uint32_t> currentIds;
         if (!needId.empty()) {
             std::vector<uint32_t> nid(needId.size(), 0);
             reqs.clear();
             for (size_t k = 0; k < needId.size(); ++k) reqs.push_back({uintptr_t(out.ents[needId[k]].ptr + dz::kEntNetId), &nid[k], 4});
             gProc->readMany(reqs);
             for (size_t k = 0; k < needId.size(); ++k)
-                if (reqs[k].ok) gDzEntNetId[out.ents[needId[k]].ptr] = nid[k];
+                if (reqs[k].ok && nid[k]) currentIds[out.ents[needId[k]].ptr] = nid[k];
         }
+        uint32_t myId = 0;
+        if (local && gProc->read(uintptr_t(local + dz::kEntNetId), myId) && myId) currentIds[local] = myId;
+        resolvedNames = player_identity::resolve(gDzRoster, currentIds);
         for (DzSnap::E& e : out.ents) {
             if (e.kind != 1) continue;
-            const auto idIt = gDzEntNetId.find(e.ptr);
-            if (idIt == gDzEntNetId.end()) continue;
-            const auto nmIt = gDzRoster.find(idIt->second);
-            if (nmIt != gDzRoster.end()) e.name = nmIt->second;
+            const auto current = currentIds.find(e.ptr);
+            if (current != currentIds.end()) {
+                auto& previous = gDzWebTrackNetIds[e.ptr];
+                if (previous && previous != current->second)
+                    e.webTrackId = gDzWebTrackIds[e.ptr] = ++gDzNextWebTrackId;
+                previous = current->second;
+            }
+            const auto named = resolvedNames.find(e.ptr);
+            e.name = named == resolvedNames.end() ? std::string() : named->second;
         }
+        gDzEntNetId = std::move(currentIds);
 #ifndef HIRSCHGANGWARE_NO_DIAG
         static ULONGLONG lastRosterLog = 0;
         if (now - lastRosterLog >= 10000) {
@@ -1642,7 +1730,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
                 if (e.kind != 1) continue;
                 ++survivors;
                 const auto idIt = gDzEntNetId.find(e.ptr);
-                if (idIt == gDzEntNetId.end() || !gDzRoster.count(idIt->second)) continue;
+                if (idIt == gDzEntNetId.end() || e.name.empty()) continue;
                 ++named;
                 if (sample.size() < 160) sample += (sample.empty() ? "" : ", ") + e.name;
             }
@@ -1650,13 +1738,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
                     sample.c_str());
         }
 #endif
-        if (local && gDzMeName.empty()) {
-            uint32_t myId = 0;
-            if (gProc->read(uintptr_t(local + dz::kEntNetId), myId) && myId) {
-                const auto nmIt = gDzRoster.find(myId);
-                if (nmIt != gDzRoster.end()) gDzMeName = nmIt->second;
-            }
-        }
+        const auto own = resolvedNames.find(local);
+        if (own != resolvedNames.end()) gDzMeName = own->second;
     }
 
     if (now - gDzServerTick >= 5000) {
@@ -1672,6 +1755,54 @@ void scanDayz(DzSnap& out, const char*& stage) {
             best = cleanName(tb, kSName);
         std::lock_guard<std::mutex> lk(gDzServerMx);
         gDzServer = best;
+    }
+
+    if (gDzReadHealth.load(std::memory_order_relaxed)) {
+        static uint64_t readAt = 0;
+        static player_health::Snapshot feed;
+        const bool poll = !readAt || now - readAt >= 500;
+        if (poll) {
+            readAt = now;
+            std::ifstream file(exeDir() + "\\player-health.tsv", std::ios::binary);
+            if (file) {
+                std::string bytes(player_health::maxFeedBytes, '\0');
+                file.read(bytes.data(), std::streamsize(bytes.size()));
+                bytes.resize(size_t(file.gcount()));
+                feed = player_health::parse(bytes);
+            } else {
+                feed = {};
+            }
+        }
+        out.healthStatus = feed.at ? player_health::Status::StaleOrWrongSession : player_health::Status::Missing;
+        const auto wallTime = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        std::string server;
+        if (feed.at) {
+            std::lock_guard<std::mutex> lk(gDzServerMx);
+            server = gDzServer;
+        }
+        if (feed.current(uint64_t(wallTime), out.mapId, server)) {
+            out.healthStatus = player_health::Status::NoMatch;
+            for (auto& e : out.ents) {
+                const auto peer = gDzEntNetId.find(e.ptr);
+                if (e.kind == 1 && peer != gDzEntNetId.end())
+                    e.health = feed.find(peer->second, e.feet.x, e.feet.z);
+            }
+            static uint32_t ownPeer = 0;
+            static uint64_t peerWorld = 0, peerEntity = 0, peerReadAt = 0;
+            if (local && out.haveMe) {
+                if (world != peerWorld || local != peerEntity || now - peerReadAt >= 500) {
+                    peerWorld = world;
+                    peerEntity = local;
+                    peerReadAt = now;
+                    if (!gProc->read(uintptr_t(local + dz::kEntNetId), ownPeer)) ownPeer = 0;
+                }
+                out.meHealth = feed.find(ownPeer, out.me.x, out.me.z);
+            }
+            if (player_health::valid(out.meHealth) || std::any_of(out.ents.begin(), out.ents.end(),
+                [](const DzSnap::E& player) { return player_health::valid(player.health); }))
+                out.healthStatus = player_health::Status::Ready;
+        }
     }
 
     if (gSettings.dzHeld || gDzReadWebHeld.load(std::memory_order_relaxed)) {
@@ -1764,22 +1895,19 @@ void scanDayz(DzSnap& out, const char*& stage) {
         }
 #endif
     }
-    out.meName = gDzMeName;
+    const auto ownName = resolvedNames.find(local);
+    out.meName = ownName != resolvedNames.end() ? ownName->second : std::string();
     out.online = gDzOnline;
 
     gDzWorldPub.store(world, std::memory_order_relaxed);
-    if (gSettings.dzLoot || gDzReadEvents.load(std::memory_order_relaxed)) {
+    if (gDzLootInterval.load(std::memory_order_relaxed)) {
         if (!gDzLootThread.joinable()) dzLootPass(world);
         std::lock_guard<std::mutex> lk(gDzLootMx);
-        if (gDzLootWorld == world) {
-            if (gSettings.dzLoot) {
-                out.loot = gDzLootList;
-                out.lootSlots = gDzLootSlotsPub;
-            }
-            if (now - std::min<uint64_t>(now, gDzLootEventAt) <= 3000) {
-                out.events = gDzLootEvents;
-                out.eventRevision = gDzLootEventRevision;
-            }
+        if (gDzLootWorld == world && now - std::min<uint64_t>(now, gDzLootEventAt) <= 3000) {
+            out.loot = gDzLootList;
+            out.lootSlots = gDzLootSlotsPub;
+            out.events = gDzLootEvents;
+            out.eventRevision = gDzLootEventRevision;
         }
     }
     stage = "ok";
@@ -1797,22 +1925,39 @@ uint32_t dzLootLayout(const uint8_t* raw, size_t bytes) {
         if ((f == 0 || f == 1) && (p == 0 || dz::heapPtr(p))) ++sane;
         if (f == 1 && dz::heapPtr(p)) ++live;
     }
-    return n >= 4 && live > 0 && sane * 10 >= n * 9 ? kLootStride : 8;
+    if (n >= 4 && live > 0 && sane * 10 >= n * 9) return kLootStride;
+    size_t pointers = 0;
+    const size_t flat = bytes / 8;
+    for (size_t i = 0; i < flat; ++i) {
+        uint64_t p = 0;
+        std::memcpy(&p, raw + i * 8, 8);
+        pointers += dz::heapPtr(p);
+    }
+    return pointers * 2 > flat ? 8 : 0;
 }
 
 void dzLootPass(uint64_t world) {
     const ULONGLONG now = GetTickCount64();
     const auto eventRevision = gDzEventRevision.load(std::memory_order_relaxed);
     const bool readEvents = gDzReadEvents.load(std::memory_order_relaxed);
+    const bool readStashLoot = gDzReadStashLoot.load(std::memory_order_relaxed);
+    const bool readCoveredVehicles = gDzReadCoveredVehicles.load(std::memory_order_relaxed);
+    const bool readHighValues = gDzReadHighValues.load(std::memory_order_relaxed);
     std::unordered_set<uint64_t> freshEventPositions;
     std::shared_ptr<const std::vector<radar_event::Marker>> events;
     thread_local radar_event::Tracker eventTracker;
     thread_local uint64_t lootWorld = 0;
-    thread_local std::unordered_map<uint64_t, std::optional<radar_event::Kind>> eventTypes;
+    struct NearbyType {
+        std::string name;
+        std::optional<radar_event::Kind> event;
+        int category;
+        uint64_t retryAt;
+    };
+    thread_local std::unordered_map<uint64_t, NearbyType> nearbyTypes;
     const bool worldChanged = world != lootWorld;
     if (worldChanged) {
         lootWorld = world;
-        eventTypes.clear();
+        nearbyTypes.clear();
         gDzLootVs.clear();
         gDzLootPos.clear();
         gDzLootName.clear();
@@ -1843,43 +1988,57 @@ void dzLootPass(uint64_t world) {
         std::vector<uint64_t> lslots;
         if (lreq[0].ok && dz::heapPtr(lbuf) && alloc && alloc <= dz::kMaxLoot) {
             if (stride == 0) {
-                std::vector<uint8_t> probe(alloc * 8, 0);
-                lreq = {{uintptr_t(lbuf), probe.data(), probe.size()}};
+                constexpr size_t probeSize = 32 * kLootStride;
+                const size_t bytes = size_t(alloc) * 8;
+                const size_t span = std::min(probeSize, bytes);
+                const size_t tail = (bytes - span) / kLootStride * kLootStride;
+                const size_t offsets[] = {0, tail / 2 / kLootStride * kLootStride, tail};
+                std::array<std::array<uint8_t, probeSize>, 3> probe{};
+                lreq.clear();
+                for (size_t i = 0; i < probe.size(); ++i)
+                    lreq.push_back({uintptr_t(lbuf + offsets[i]), probe[i].data(), span});
                 gProc->readMany(lreq);
-                if (lreq[0].ok) {
-                    stride = dzLootLayout(probe.data(), probe.size());
+                for (size_t i = 0; i < probe.size(); ++i) {
+                    if (!lreq[i].ok) continue;
+                    const auto layout = dzLootLayout(probe[i].data(), span);
+                    if (layout == kLootStride) { stride = layout; break; }
+                    if (layout == 8) stride = layout;
+                }
 #ifndef HIRSCHGANGWARE_NO_DIAG
+                if (stride) {
                     static uint32_t logged = 0;
                     if (stride != logged)
                         logLine("[loot] item table: %s entries, alloc %llu, valid %llu",
                                 stride == kLootStride ? "flagged 0x18" : "flat 8-byte", (unsigned long long)alloc,
                                 (unsigned long long)lvalid);
                     logged = stride;
+                }
 #endif
-                }
             }
-            if (stride == kLootStride) {
-                std::vector<uint8_t> raw(alloc * kLootStride, 0);
-                lreq = {{uintptr_t(lbuf), raw.data(), raw.size()}};
-                gProc->readMany(lreq);
-                slotsOk = lreq[0].ok;
-                if (slotsOk) {
-                    lslots.reserve(lvalid && lvalid <= alloc ? lvalid : alloc);
-                    for (size_t i = 0; i < alloc; ++i) {
-                        uint16_t f;
-                        uint64_t p;
-                        std::memcpy(&f, &raw[i * kLootStride], 2);
-                        std::memcpy(&p, &raw[i * kLootStride + kLootEntPtr], 8);
-                        if (f == 1 && dz::heapPtr(p)) lslots.push_back(p);
-                    }
-                }
-            } else if (stride == 8) {
+            if (stride) {
+                constexpr size_t rowsPerRead = 64;
                 const uint64_t count = hdr[1] >> 32;
-                const uint64_t n = count && count <= alloc ? count : alloc;
-                lslots.assign(n, 0);
-                lreq = {{uintptr_t(lbuf), lslots.data(), n * 8}};
+                const size_t rows = stride == 8 && count && count <= alloc ? size_t(count) : size_t(alloc);
+                std::vector<uint8_t> raw(rows * stride, 0);
+                lreq.clear();
+                for (size_t row = 0; row < rows; row += rowsPerRead)
+                    lreq.push_back({uintptr_t(lbuf + row * stride), raw.data() + row * stride,
+                                    std::min(rowsPerRead, rows - row) * stride});
                 gProc->readMany(lreq);
-                slotsOk = lreq[0].ok;
+                slotsOk = std::all_of(lreq.begin(), lreq.end(), [](const auto& part) { return part.ok; });
+                lslots.reserve(lvalid && lvalid <= rows ? lvalid : rows);
+                for (size_t i = 0; i < rows; ++i) {
+                    if (!lreq[i / rowsPerRead].ok) continue;
+                    const auto row = raw.data() + i * stride;
+                    uint64_t ptr = 0;
+                    if (stride == kLootStride) {
+                        uint16_t f;
+                        std::memcpy(&f, row, sizeof f);
+                        if (f != 1) continue;
+                        std::memcpy(&ptr, row + kLootEntPtr, sizeof ptr);
+                    } else std::memcpy(&ptr, row, sizeof ptr);
+                    if (dz::heapPtr(ptr)) lslots.push_back(ptr);
+                }
             }
         }
 #ifndef HIRSCHGANGWARE_NO_DIAG
@@ -1895,10 +2054,10 @@ void dzLootPass(uint64_t world) {
             prevSlots.swap(cur);
         }
 #endif
-        if (slotsOk && !lslots.empty()) {
+        if (!lslots.empty()) {
             const uint64_t ln = lslots.size();
             lootSlots = ln;
-            if (lootSweep) {
+            if (lootSweep && slotsOk) {
                 const std::unordered_set<uint64_t> live(lslots.begin(), lslots.end());
                 const auto prune = [&live](auto& m) {
                     for (auto it = m.begin(); it != m.end();) it = live.count(it->first) ? std::next(it) : m.erase(it);
@@ -1939,13 +2098,25 @@ void dzLootPass(uint64_t world) {
                 }
             }
             std::vector<uint64_t> needPos;
-            size_t eventPositions = 0;
+            size_t eventPositions = 0, stashPositions = 0;
             for (uint64_t s : lslots) {
                 const auto v = gDzLootVs.find(s);
                 if (v == gDzLootVs.end()) continue;
                 if (gDzLootPos.find(s) == gDzLootPos.end()) {
                     needPos.push_back(s);
-                } else if (readEvents && eventPositions < radar_event::kMaxMarkers) {
+                    continue;
+                }
+                if ((readStashLoot || readCoveredVehicles || readHighValues) && stashPositions < webmap::kStashLootLimit) {
+                    const auto cat = gDzLootCat.find(s);
+                    if (cat != gDzLootCat.end() && ((readStashLoot && loot::shown(loot::kStashLoot, cat->second)) ||
+                        (readCoveredVehicles && cat->second == loot::CoveredVehicle) ||
+                        (readHighValues && cat->second == loot::HighValue))) {
+                        needPos.push_back(s);
+                        ++stashPositions;
+                        continue;
+                    }
+                }
+                if (readEvents && eventPositions < radar_event::kMaxMarkers) {
                     const auto name = gDzLootName.find(s);
                     if (name != gDzLootName.end() && radar_event::knownType(name->second)) {
                         needPos.push_back(s);
@@ -1959,7 +2130,7 @@ void dzLootPass(uint64_t world) {
                 for (size_t i = 0; i < needPos.size(); ++i) lreq.push_back({uintptr_t(gDzLootVs[needPos[i]] + dz::kVsPos), &pv[i], 12});
                 gProc->readMany(lreq);
                 for (size_t i = 0; i < needPos.size(); ++i) {
-                    if (!lreq[i].ok || !std::isfinite(pv[i].x)) continue;
+                    if (!lreq[i].ok || !std::isfinite(pv[i].x) || !std::isfinite(pv[i].z)) continue;
                     gDzLootPos[needPos[i]] = pv[i];
                     if (readEvents) freshEventPositions.insert(needPos[i]);
                 }
@@ -1980,7 +2151,7 @@ void dzLootPass(uint64_t world) {
                 for (size_t i = 0; i < needName.size(); ++i)
                     lreq.push_back({uintptr_t(dz::heapPtr(cfg[i]) ? cfg[i] + dz::kCfgName : 0), &str[i], 8});
                 gProc->readMany(lreq);
-                constexpr size_t kNameBytes = 48;
+                constexpr size_t kNameBytes = 96;
                 std::vector<uint8_t> nb(needName.size() * kNameBytes, 0);
                 lreq.clear();
                 for (size_t i = 0; i < needName.size(); ++i)
@@ -2022,9 +2193,9 @@ void dzLootPass(uint64_t world) {
                 list.push_back(std::move(li));
             }
         }
-        if (readEvents) {
+        if (readEvents || readStashLoot || readCoveredVehicles || readHighValues) {
             std::optional<radar_event::Point> observer;
-            {
+            if (readEvents) {
                 std::lock_guard<std::mutex> lock(gDzSnapMx);
                 if (gDzSnap.world == world && gDzSnap.haveMe && gDzSnap.tUs &&
                     qpcUs() - gDzSnap.tUs <= 1500000) {
@@ -2033,7 +2204,7 @@ void dzLootPass(uint64_t world) {
                 }
             }
             std::vector<radar_event::Object> observations;
-            if (slotsOk) {
+            if (readEvents && slotsOk) {
                 observations.reserve(lslots.size());
                 for (const auto ptr : lslots) {
                     if (!dz::heapPtr(ptr)) continue;
@@ -2054,41 +2225,59 @@ void dzLootPass(uint64_t world) {
                     nearby = gDzEventSlots;
             }
             const std::unordered_set<uint64_t> live(nearby.begin(), nearby.end());
-            for (auto it = eventTypes.begin(); it != eventTypes.end();)
-                it = live.count(it->first) ? std::next(it) : eventTypes.erase(it);
+            for (auto it = nearbyTypes.begin(); it != nearbyTypes.end();)
+                it = live.count(it->first) ? std::next(it) : nearbyTypes.erase(it);
             std::vector<uint64_t> unknown;
             for (uint64_t ptr : nearby) {
-                if (!eventTypes.count(ptr) && std::find(unknown.begin(), unknown.end(), ptr) == unknown.end())
+                const auto type = nearbyTypes.find(ptr);
+                const bool due = type == nearbyTypes.end() || (type->second.retryAt && now >= type->second.retryAt);
+                if (due && std::find(unknown.begin(), unknown.end(), ptr) == unknown.end())
                     unknown.push_back(ptr);
                 if (unknown.size() == 24) break;
             }
             if (!unknown.empty()) {
                 const auto names = dzTypeNames(unknown);
-                for (size_t i = 0; i < names.size(); ++i)
-                    eventTypes[unknown[i]] = radar_event::knownType(names[i]);
+                for (size_t i = 0; i < names.size(); ++i) {
+                    const auto& name = names[i];
+                    nearbyTypes.insert_or_assign(unknown[i], NearbyType{
+                        name, radar_event::knownType(name), loot::classify(LC_Other, name), name.empty() ? now + 3000 : 0});
+                }
             }
-            std::vector<uint64_t> confirmed;
+            struct NearbyRead { uint64_t ptr; bool mapLoot; };
+            std::vector<NearbyRead> confirmed;
             for (uint64_t ptr : nearby) {
-                const auto type = eventTypes.find(ptr);
-                if (type != eventTypes.end() && type->second) confirmed.push_back(ptr);
-                if (confirmed.size() == radar_event::kMaxMarkers) break;
+                const auto type = nearbyTypes.find(ptr);
+                if (type == nearbyTypes.end()) continue;
+                const bool event = readEvents && type->second.event.has_value();
+                const bool mapType = loot::mapSourceCategory(type->second.category,
+                    readStashLoot, readCoveredVehicles, readHighValues);
+                const bool mapLoot = mapType &&
+                    (!gDzLootPos.count(ptr) || std::find(lslots.begin(), lslots.end(), ptr) == lslots.end());
+                if ((event || mapLoot) && std::none_of(confirmed.begin(), confirmed.end(),
+                        [ptr](const NearbyRead& entry) { return entry.ptr == ptr; })) confirmed.push_back({ptr, mapLoot});
+                if (confirmed.size() == webmap::kStashLootLimit) break;
             }
             if (!confirmed.empty()) {
                 std::vector<uint64_t> visual(confirmed.size());
                 lreq.clear();
                 for (size_t i = 0; i < confirmed.size(); ++i)
-                    lreq.push_back({uintptr_t(confirmed[i] + dz::kVisualState), &visual[i], 8});
+                    lreq.push_back({uintptr_t(confirmed[i].ptr + dz::kVisualState), &visual[i], 8});
                 gProc->readMany(lreq);
                 std::vector<Vec3> positions(confirmed.size());
                 lreq.clear();
                 for (size_t i = 0; i < confirmed.size(); ++i)
                     lreq.push_back({uintptr_t(dz::heapPtr(visual[i]) ? visual[i] + dz::kVsPos : 0), &positions[i], 12});
                 gProc->readMany(lreq);
-                for (size_t i = 0; i < confirmed.size(); ++i) if (lreq[i].ok)
-                    observations.push_back({confirmed[i], radar_event::Point{positions[i].x, positions[i].z},
-                                            eventTypes.at(confirmed[i])});
+                for (size_t i = 0; i < confirmed.size(); ++i) {
+                    const radar_event::Point point{positions[i].x, positions[i].z};
+                    if (!lreq[i].ok || !radar_event::valid(point)) continue;
+                    const auto [ptr, mapLoot] = confirmed[i];
+                    const auto& type = nearbyTypes.at(ptr);
+                    if (readEvents && type.event) observations.push_back({ptr, point, type.event});
+                    if (mapLoot) list.push_back({positions[i], type.name, type.category, true});
+                }
             }
-            events = std::make_shared<const std::vector<radar_event::Marker>>(
+            if (readEvents) events = std::make_shared<const std::vector<radar_event::Marker>>(
                 eventTracker.update(world, eventRevision, now, observations, observer, slotsOk));
         }
     }
@@ -2240,7 +2429,7 @@ void dzCamLoop() {
                 omega = vel = Vec3{};
             }
             std::lock_guard<std::mutex> lk(gDzCamMx);
-            gDzCamShare = DzCamShare{c, world, t0, prevChangeUs, omega, vel};
+            gDzCamShare = DzCamShare{c, world, t0, prevChangeUs, omega, vel, active};
         }
         next += period;
         const uint64_t now = qpcUs();
@@ -2290,6 +2479,8 @@ dz::Cam predictCam(const dz::Cam& c) {
 
 void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
     gBoxes.clear();
+    gDzTriggerRegions.clear();
+    trigger::live().head = {};
     const float range = float(gSettings.dzRange);
     const float w = float(gView.right - gView.left), h = float(gView.bottom - gView.top);
     const uint64_t nowUs = qpcUs();
@@ -2298,7 +2489,7 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
         Vec3 feet = ent.feet;
         Vec3 lead{0, 0, 0};
         if (ent.posUs) {
-            const double age = std::clamp(double(nowUs > ent.posUs ? nowUs - ent.posUs : 0) / 1e6, 0.0, 0.30);
+            const float age = overlay_motion::leadSeconds(ent.posUs, nowUs);
             lead = {float(ent.vel.x * age), float(ent.vel.y * age), float(ent.vel.z * age)};
             feet.x += lead.x;
             feet.y += lead.y;
@@ -2323,8 +2514,41 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
         e.name = !ent.name.empty() ? ent.name : kDefault[std::clamp(ent.kind, 0, 4)];
         Box b{gView.left + tx - bw / 2, gView.top + ty, bw, bh, e, dist, ent.held, !friends::contains(e.name), Skeleton{}};
         b.kind = ent.kind;
+        b.health = ent.health;
         b.id = ent.ptr;
         if (ent.hasBones) {
+            const auto& triggerConfig = trigger::cfg();
+            if ((triggerConfig.enabled || triggerConfig.moduleOpen || triggerConfig.showRegions) &&
+                (triggerConfig.maxDistM <= 0 || dist <= float(triggerConfig.maxDistM))) {
+                std::array<Vec3, DJ_Count> worldJoints{};
+                for (int j = 0; j < DJ_Count; ++j)
+                    worldJoints[size_t(j)] = {ent.joints[j].x + lead.x, ent.joints[j].y + lead.y, ent.joints[j].z + lead.z};
+                if (ent.kind == 1 && dayz_camera::finite(worldJoints[0])) {
+                    float hx = 0, hy = 0;
+                    if (dayz_camera::toScreen(view, worldJoints[0], w, h, hx, hy)) {
+                        const float offset = std::hypot(hx + gView.left - crosshair::center(gView.left,gView.right),
+                                                        hy + gView.top - crosshair::center(gView.top,gView.bottom));
+                        auto& probe = trigger::live().head;
+                        if (offset < probe.offsetPx) {
+                            const auto shape = trigger_geometry::headShape(worldJoints);
+                            const uint64_t poseAt = std::min(ent.jointsUs, ent.rootUs);
+                            const Vec3 delta{worldJoints[0].x-view.pos.x,worldJoints[0].y-view.pos.y,worldJoints[0].z-view.pos.z};
+                            const float depth = dayz_camera::dot(delta,view.fwd);
+                            probe = {};
+                            probe.range = dist;probe.gap = shape.gap;probe.offsetPx = offset;probe.isFriend = !b.enemy;
+                            probe.ageMs = poseAt && nowUs >= poseAt ? float(nowUs-poseAt)/1000.f : -1.f;
+                            probe.radiusPx = depth>0 ? std::min(w*.5f*shape.radius/(depth*view.px),h*.5f*shape.radius/(depth*view.py)) : 0;
+                            probe.reason = !dayz_camera::fresh(poseAt,nowUs,trigger_geometry::kPoseMaxAgeUs) ? "pose too old/invalid" :
+                                !b.enemy ? "friend excluded" : !(triggerConfig.hitMask & trigger::H_Head) ? "head disabled" : shape.reason;
+                        }
+                    }
+                }
+                trigger::Cand identity;
+                identity.dist = dist; identity.kind = ent.kind; identity.isFriend = !b.enemy; identity.id = b.id;
+                trigger_geometry::appendBody(view,
+                    {float(gView.left), float(gView.top), float(gView.right), float(gView.bottom)},
+                    worldJoints, std::min(ent.jointsUs, ent.rootUs), nowUs, identity, gDzTriggerRegions);
+            }
             for (int j = 0; j < DJ_Count; ++j) {
                 float jx, jy;
                 const Vec3 jp{ent.joints[j].x + lead.x, ent.joints[j].y + lead.y, ent.joints[j].z + lead.z};
@@ -2335,8 +2559,12 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
                     b.skel.ok[j] = false;
                 }
             }
-            if (b.skel.ok[DJ_Head] && b.skel.ok[DJ_Neck])
-                b.skel.headRadius = std::max(2, int(std::abs(b.skel.pt[DJ_Head].y - b.skel.pt[DJ_Neck].y)));
+            if (b.skel.ok[DJ_Head] && b.skel.ok[DJ_Neck]) {
+                const auto shape=trigger_geometry::headShape(
+                    {ent.joints[DJ_Head].x+lead.x,ent.joints[DJ_Head].y+lead.y,ent.joints[DJ_Head].z+lead.z},
+                    {ent.joints[DJ_Neck].x+lead.x,ent.joints[DJ_Neck].y+lead.y,ent.joints[DJ_Neck].z+lead.z});
+                b.skel.head=trigger_geometry::projectDisc(view,{float(gView.left),float(gView.top),float(gView.right),float(gView.bottom)},shape.center,shape.radius);
+            }
             {
                 float jx0 = 1e9f, jy0 = 1e9f, jx1 = -1e9f, jy1 = -1e9f;
                 int jn = 0;
@@ -2362,17 +2590,18 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
     }
 
     gDzLootPts.clear();
-    if (gSettings.dzLoot && snap.loot) {
+    if (!clutch::runtime().active && gSettings.dzLoot && snap.loot) {
         float lootRange = range;
         if (gSettings.dzLootRange > 0 && float(gSettings.dzLootRange) < lootRange) lootRange = float(gSettings.dzLootRange);
         const bool whitelist = loot::filter().mode == loot::FilterWhite;
         for (const DzLootItem& it : *snap.loot) {
+            if (it.mapOnly) continue;
             const Vec3& p = it.pos;
             if (!std::isfinite(p.x) || std::fabs(p.x) > 50000 || std::fabs(p.z) > 50000) continue;
             const float dx = p.x - me.x, dy = p.y - me.y, dzz = p.z - me.z;
             const float dist = std::sqrt(dx * dx + dy * dy + dzz * dzz);
-            if (dist > lootRange && it.cat != LC_Rare) continue;
-            if (dist > range) continue;
+            if (dist > loot::effectiveRange(it.cat, lootRange) && it.cat != LC_Rare) continue;
+            if (dist > loot::effectiveRange(it.cat, range)) continue;
             if (gSettings.dzLootValuables && !whitelist && !loot::valuable(it.cat)) continue;
             if (!loot::visible(gSettings.dzLootCats, it.cat, it.name)) continue;
             float sx, sy;
@@ -2390,9 +2619,13 @@ void updateDzRadar(const DzSnap& snap, const Vec3& me, const Vec3& fwd) {
             gDzRadarSnap = snap;
         gDzRadar.me = me;
         gDzRadar.fwd = fwd;
-        for (const DzSnap::E& ent : gDzRadarSnap.ents) gDzRadar.pts.push_back({ent.feet.x, ent.feet.z, ent.kind, &ent.name, ent.fwdX, ent.fwdZ, &ent.held});
-        if (gSettings.dzLoot && gDzRadarSnap.loot)
-            for (const DzLootItem& it : *gDzRadarSnap.loot) gDzRadar.pts.push_back({it.pos.x, it.pos.z, 10 + it.cat, &it.name});
+        for (const DzSnap::E& ent : gDzRadarSnap.ents) gDzRadar.pts.push_back({ent.feet.x, ent.feet.z, ent.kind, &ent.name, ent.fwdX, ent.fwdZ, &ent.held, ent.health});
+        if (gDzRadarSnap.loot)
+            for (const DzLootItem& it : *gDzRadarSnap.loot)
+                if (it.cat == loot::HighValue ? gSettings.dzHighValues :
+                    it.cat == loot::CoveredVehicle ? loot::shown(gSettings.dzLootCats, it.cat) :
+                    (gSettings.dzLoot && !it.mapOnly) || loot::shown(gSettings.radarStashLootMask(), it.cat))
+                    gDzRadar.pts.push_back({it.pos.x, it.pos.z, 10 + it.cat, &it.name});
     }
 }
 
@@ -2471,6 +2704,7 @@ void dzReadLoop() {
     ULONGLONG lastSpeed = lastAlive;
     constexpr ULONGLONG kSpeedMs = 30000;
     int miss = 0;
+    const char* lastAliveDetail = nullptr;
 #ifndef HIRSCHGANGWARE_NO_DIAG
     LARGE_INTEGER qpf;
     QueryPerformanceFrequency(&qpf);
@@ -2488,9 +2722,15 @@ void dzReadLoop() {
         const ULONGLONG t = GetTickCount64();
         if (t - lastAlive >= 500) {
             lastAlive = t;
-            if (gProc->alive()) miss = 0;
-            else if (++miss >= 4) {
-                logLine("[log] game process gone on the target (%d checks)", miss);
+            const bool alive = gProc->alive();
+            miss = alive ? 0 : miss + 1;
+            const char* detail = gProc->aliveDetail();
+            if (detail != lastAliveDetail || miss == 1 || miss == 4) {
+                logLine("[dma] liveness: %s; failed checks=%d", detail, miss);
+                lastAliveDetail = detail;
+            }
+            if (miss >= 4) {
+                logLine("[log] target/DMA liveness failed (%d checks): %s", miss, detail);
                 gDzGone = true;
                 break;
             }
@@ -2564,21 +2804,39 @@ void dzLootLoop() {
     while (gDzReadRun.load(std::memory_order_relaxed)) {
         const ULONGLONG t0 = GetTickCount64();
         const uint64_t world = gDzWorldPub.load(std::memory_order_relaxed);
-        if ((gSettings.dzLoot || gDzReadEvents.load(std::memory_order_relaxed)) && world) dzLootPass(world);
-        const ULONGLONG interval = gSettings.dzLoot ? kLootPassMs : 300;
+        const unsigned requested = gDzLootInterval.load(std::memory_order_relaxed);
+        if (requested && world) dzLootPass(world);
+        const ULONGLONG interval = requested ? requested : 300;
         const ULONGLONG spent = GetTickCount64() - t0;
         std::this_thread::sleep_for(std::chrono::milliseconds(spent < interval ? interval - spent : 1));
     }
 }
 
 void updateWebmapReaders() {
-    const auto& web = gSettings.webmap;
+    auto& web = gSettings.webmap;
+    web.stashLootMask = gSettings.radarStashLootMask();
+    const bool stashLoot = web.stashLootMask != 0;
+    const bool coveredVehicles = loot::shown(gSettings.dzLootCats, loot::CoveredVehicle);
+    if (stashLoot) web.release |= webmap::StashLoot;
+    else web.release &= ~unsigned(webmap::StashLoot);
+    if (gSettings.dzVehicles || coveredVehicles) web.release |= webmap::Vehicles;
+    else web.release &= ~unsigned(webmap::Vehicles);
+    if (gSettings.dzHighValues) web.release |= webmap::HighValues;
+    else web.release &= ~unsigned(webmap::HighValues);
     const bool published = web.enabled && web.shares(webmap::CurrentMap);
+    gDzReadHealth.store(gSettings.dzEspHealth || gSettings.dzRadarHealth || (published && web.shares(webmap::PlayerHealth)),
+                        std::memory_order_relaxed);
     const bool events = gSettings.dzRadarEvents || (published && web.shares(webmap::Events));
     if (gDzReadEvents.exchange(events, std::memory_order_relaxed) != events)
         ++gDzEventRevision;
+    gDzReadStashLoot.store(stashLoot, std::memory_order_relaxed);
+    gDzReadCoveredVehicles.store(coveredVehicles, std::memory_order_relaxed);
+    gDzReadHighValues.store(gSettings.dzHighValues, std::memory_order_relaxed);
+    gDzLootInterval.store(gSettings.dzLoot ? kLootPassMs : events || stashLoot || coveredVehicles || gSettings.dzHighValues ? 300 : 0,
+                          std::memory_order_relaxed);
     gDzReadWebHeld.store(published && web.shares(webmap::PlayerHeld) &&
         (web.shares(webmap::Players) || web.shares(webmap::Own)), std::memory_order_relaxed);
+    webmap::configure(web, exeDir());
 }
 
 void startDzThread() {
@@ -2620,12 +2878,14 @@ void publishWebmap(const DzSnap& snap, const Vec3* heading) {
     radar::Frame frame;
     frame.mapSize = dzMapSize(id);
     if (options.shares(webmap::Events)) frame.events = gDzVisibleEvents;
+    if (options.shares(webmap::Corpses)) frame.corpses = gDzVisibleCorpses;
     frame.ok = options.shares(webmap::Own) && snap.haveMe;
     if (frame.ok) {
         frame.meX = snap.me.x;
         frame.meZ = snap.me.z;
         if (options.shares(webmap::PlayerNames)) frame.meName = snap.meName;
         if (options.shares(webmap::PlayerHeld)) frame.meHeld = snap.meHeld;
+        if (options.shares(webmap::PlayerHealth)) frame.meHealth = snap.meHealth;
         if (options.shares(webmap::Heading) && heading) {
             frame.fwdX = heading->x;
             frame.fwdZ = heading->z;
@@ -2641,10 +2901,11 @@ void publishWebmap(const DzSnap& snap, const Vec3* heading) {
             d.webFriend = !player->name.empty() && friends::contains(player->name);
             if (options.shares(webmap::PlayerNames)) d.name = player->name;
             if (options.shares(webmap::PlayerHeld)) d.held = player->held;
+            if (options.shares(webmap::PlayerHealth)) d.health = player->health;
         }
         frame.dots.push_back(std::move(d));
     };
-    unsigned counts[5]{};
+    unsigned counts[4]{};
     const bool radarLayer[]{true, gSettings.dzInfected, gSettings.dzAnimals, gSettings.dzVehicles};
     constexpr webmap::Release release[]{webmap::Players, webmap::Infected, webmap::Animals, webmap::Vehicles};
     constexpr radar::Icon icon[]{radar::Icon::Survivor, radar::Icon::Infected, radar::Icon::Animal, radar::Icon::Vehicle};
@@ -2658,20 +2919,188 @@ void publishWebmap(const DzSnap& snap, const Vec3* heading) {
             ++counts[kind];
         }
     }
-    if (options.shares(webmap::Loot) && gSettings.dzLoot && snap.loot) {
+    const bool shareLoot = options.shares(webmap::Loot) && gSettings.dzLoot;
+    const bool mapMatches = snap.mapId.empty() || snap.mapId == id;
+    const bool shareStashLoot = options.shares(webmap::StashLoot) && mapMatches;
+    const bool shareCoveredVehicles = options.shares(webmap::Vehicles) && mapMatches &&
+                                      loot::shown(gSettings.dzLootCats, loot::CoveredVehicle);
+    const bool shareHighValues = options.shares(webmap::HighValues) && mapMatches;
+    if ((shareLoot || shareStashLoot || shareCoveredVehicles || shareHighValues) && snap.loot) {
+        unsigned ordinary = 0, special = 0, highValues = 0;
         for (const auto& d : *snap.loot) {
-            if (counts[4] == 512) break;
-            if (!loot::visible(gSettings.dzLootCats, d.cat, d.name)) continue;
-            add(d.pos.x, d.pos.z, radar::Icon::Loot, d.cat);
-            ++counts[4];
+            if (!radar_event::valid({d.pos.x, d.pos.z}) || d.pos.x > frame.mapSize || d.pos.z > frame.mapSize) continue;
+            if (d.cat == loot::HighValue) {
+                if (shareHighValues && highValues < 512) {
+                    add(d.pos.x, d.pos.z, radar::Icon::Loot, d.cat);
+                    frame.dots.back().label = d.name; // Internal type; only Bitcoin's flag goes on the wire.
+                    ++highValues;
+                }
+            } else if (d.cat == loot::CoveredVehicle) {
+                if (shareCoveredVehicles && counts[3] < 512) {
+                    add(d.pos.x, d.pos.z, radar::Icon::Loot, d.cat);
+                    ++counts[3];
+                }
+            } else if (loot::shown(loot::kStashLoot, d.cat)) {
+                if (!shareStashLoot || !loot::shown(options.stashLootMask, d.cat) || special == webmap::kStashLootLimit) continue;
+                add(d.pos.x, d.pos.z, radar::Icon::Loot, d.cat);
+                frame.dots.back().webStashLoot = true;
+                ++special;
+            } else if (shareLoot && !d.mapOnly && ordinary < 512 && loot::visible(gSettings.dzLootCats, d.cat, d.name)) {
+                add(d.pos.x, d.pos.z, radar::Icon::Loot, d.cat);
+                ++ordinary;
+            }
         }
     }
     webmap::publish(id, std::move(frame));
 }
 
+void saveSettingsSoon();
+void updateAimAssist(const DzSnap& snap,const DzCamShare& camera) {
+    auto& runtime=aim_assist::runtime();
+    runtime.camera=camera.c;runtime.cameraAt=camera.tUs;
+    const auto stored=aim_assist::validated(gSettings.assist);
+    const int view=aim_assist::activeView(stored,camera.c);
+    const auto config=aim_assist::forView(stored,view,aim_assist::scopedView(stored,camera.c,view));
+    gDzAssistDrawRadiusPx=config.radiusPx;
+    aim_assist::Frame frame;
+    frame.now=qpcUs();frame.session=snap.world;frame.cameraAt=camera.tUs;frame.camera=camera.c;
+    frame.width=gView.right-gView.left;frame.height=gView.bottom-gView.top;
+    frame.held=runtime.hotkey.active;frame.inputReady=runtime.hotkey.ready;
+    frame.capturing=runtime.hotkey.binding || trigger::capturing() || trigger::probing() || clutch::runtime().binding;
+    frame.deviceReady=trigger::motionDeviceReady() && trigger::motionFeedback().verified && !trigger::motionFeedback().fault;
+    frame.directOnly=true; // No live ballistic feed; legacy preference never blocks direct mode.
+    // No verified muzzle/ballistic model exists in the current reader. Leave
+    // frame.physics invalid; prediction explicitly blocks rather than guessing.
+    static std::vector<aim_assist::Candidate> candidates;
+    runtime.diagnostics=aim_assist::prepare(snap.ents,frame,config,runtime.engine.live().target,
+        [](const std::string& name){return friends::contains(name);},candidates);
+    frame.candidates=&candidates;
+    frame.diagnostics=&runtime.diagnostics;
+    const auto& feedback=trigger::motionFeedback();
+    if(runtime.outputCycle.pending()){
+        const bool multiView=std::any_of(stored.extraViews.begin(),stored.extraViews.end(),aim_assist::usableView);
+        if(runtime.outputCycle.update(frame.camera,frame.cameraAt,frame.now,frame.session,multiView)){
+            trigger::completeMotionInterval(frame.now);
+        }
+        else if(runtime.outputCycle.failed()){
+            trigger::pauseMotionOutput(runtime.outputCycle.reason());
+            logLine("[assist-output] %s; deviceVerified=%d fault=%d",runtime.outputCycle.reason(),int(feedback.verified),int(feedback.fault));
+        }
+    }
+    const auto remote=trigger::remoteSample();
+    const bool boundKeyDown=config.key && dma_keyboard::down(remote.bits,unsigned(config.key));
+    const bool savedCalibration=config.enabled && config.outputVerified && config.countsX && config.countsY &&
+        config.lensX && config.lensY && std::abs(frame.camera.px/config.lensX-1)<=.001 &&
+        std::abs(frame.camera.py/config.lensY-1)<=.001;
+    if(savedCalibration && frame.inputReady && !frame.held && !boundKeyDown && !frame.capturing &&
+       !runtime.calibrationStart && !runtime.calibration.running() && trigger::beginMotionRestore()){
+        logLine("[assist-output] Checking device connection for saved calibration");
+    }
+    if(aim_assist::mayRearm(config,frame,feedback,boundKeyDown)){
+        if(runtime.outputCycle.releasedSourceReady(frame.camera,frame.cameraAt,frame.now,frame.session) && trigger::resumeMotionOutput()){
+            runtime.outputCycle.reset();runtime.engine.reset();
+            logLine("[assist-output] Hold key released; checking channel, calibration retained");
+        }
+    } else if(feedback.paused)runtime.outputCycle.resetReleaseObservation();
+    aim_assist::Calibration::Input measurement;
+    measurement.now=frame.now;measurement.session=frame.session;measurement.cameraAt=frame.cameraAt;measurement.camera=frame.camera;
+    measurement.cameraSource=camera.source;
+    measurement.device=trigger::motionSetupAvailable();measurement.idle=feedback.idleFresh(frame.now);
+    measurement.idleAt=feedback.at;measurement.fault=feedback.fault;measurement.generation=feedback.generation;
+    measurement.cameraOnly=feedback.cameraOnly;
+    bool heldRemote=false;
+    for(unsigned key=1;key<255;++key)heldRemote|=dma_keyboard::down(remote.bits,key);
+    measurement.interrupted=!config.enabled || !frame.inputReady || frame.capturing || heldRemote ||
+        trigger::motionPhysicalBusy() || trigger::live().keyHeld || (GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0;
+    if(runtime.calibrationStart){
+        runtime.calibrationStart=false;runtime.calibrationApplied=false;
+        runtime.measuringView=aim_assist::measurementSlot(stored,frame.camera,stored.setupScoped);
+        const bool opened=runtime.measuringView>=0 && trigger::beginMotionSetup();
+        runtime.outputCycle.reset();
+        measurement.device=opened;measurement.generation=trigger::motionFeedback().generation;
+        measurement.idle=false;measurement.fault=false;
+        measurement.cameraOnly=false;
+        measurement.compensateDrift=runtime.measuringView>0;
+        runtime.calibration.start(measurement);
+        if(!runtime.calibration.running()){
+            runtime.resumeLiveAfterSetup=false;
+            trigger::endMotionSetup(false);
+        }
+    }
+    const bool measuring=runtime.calibration.running();
+    if(measuring){
+        const auto previousStep=runtime.calibration.progress();
+        const auto command=runtime.calibration.tick(measurement);
+        if(feedback.cameraOnly && runtime.calibration.progress()>previousStep)
+            trigger::completeMotionInterval(frame.now,!runtime.calibration.usesScopeSequence());
+        if(command.x||command.y)runtime.calibration.submitted(trigger::calibrationMove(
+            command.x,command.y,frame.now+5000,runtime.calibration.usesScopeSequence()),measurement);
+        if(!runtime.calibration.running()){
+            if(runtime.calibration.complete()){
+                const auto& result=runtime.calibration.result();
+                aim_assist::saveView(gSettings.assist,runtime.measuringView,{result.countsX,result.countsY,
+                    result.lensX,result.lensY,double(result.responseUs)/1000.,result.commandLimit});
+                logLine("[assist-profile] slot=%d lens=%.6f/%.6f counts=%.6f/%.6f responseMs=%.1f stepLimit=%d",
+                    runtime.measuringView,result.lensX,result.lensY,result.countsX,result.countsY,
+                    double(result.responseUs)/1000.,result.commandLimit);
+                const bool resumeLive=aim_assist::resumeMeasuredView(gSettings.assist,frame.camera,
+                    runtime.measuringView,runtime.resumeLiveAfterSetup);
+                gSettings.assist.dryRun=!resumeLive;
+                if(resumeLive){runtime.hotkey.reset();runtime.engine.reset();}
+                runtime.calibrationApplied=true;saveSettingsSoon();
+            }
+            logLine("[assist-setup] %s; profile=%s steps=%u device=%s legacyCamera=%d responseMs=%.1f dryRun=%d",
+                runtime.calibration.complete()?"Calibration measured and saved":runtime.calibration.status(),
+                aim_assist::viewLabel(runtime.measuringView).c_str(),runtime.calibration.progress(),feedback.note,int(feedback.cameraOnly),
+                double(runtime.calibration.observedResponseUs())/1000.,int(gSettings.assist.dryRun));
+            runtime.resumeLiveAfterSetup=false;
+            trigger::endMotionSetup(runtime.calibration.complete());
+        }
+    }
+    if(measuring)frame.capturing=true;
+    frame.deviceReady=trigger::motionDeviceReady() && feedback.verified && !feedback.fault;
+    frame.outputBusy=!config.dryRun && (!feedback.idleFresh(frame.now) || !trigger::motionSetupAvailable());
+    // Readiness is a state, not a one-frame event: an existing click may defer
+    // the next move after the paced interval has already finished.
+    frame.outputCycleComplete=feedback.idleFresh(frame.now) && (!feedback.cameraOnly||!runtime.outputCycle.pending());
+    frame.outputPaused=feedback.paused;
+    frame.outputIssue=(feedback.fault||feedback.paused)?feedback.note:feedback.restoring?"CHECKING DEVICE - saved calibration":
+        !feedback.verified?"OUTPUT BLOCKED - device not verified":
+        !config.outputVerified?"OUTPUT BLOCKED - calibration not verified":nullptr;
+    frame.commandLimit=feedback.cameraOnly?config.cameraCommandLimit:127;
+    const auto live=runtime.engine.update(config,frame);
+    static uint64_t lastDiagnostic=0;
+    if(config.enabled && frame.held && frame.now-lastDiagnostic>=1000000) {
+        lastDiagnostic=frame.now;
+        const auto& d=live.diagnostics;
+        logLine("[assist] %s; profile=%d target=%llu error=%.1fpx correction=%.1fpx range=%.1fm lead=%.1fms players=%u ready=%u identityPending=%u friends=%u noBones=%u staleRoot=%u staleBones=%u offscreen=%u rangeRejected=%u circleRejected=%u calibration=%d dryRun=%d verified=%d paused=%d fault=%d",
+            live.status,view,static_cast<unsigned long long>(live.target),live.errorPx,live.correctionPx,live.range,live.trackingLeadMs,d.players,
+            d.get(aim_assist::Rejection::Ready),d.get(aim_assist::Rejection::IdentityPending),d.get(aim_assist::Rejection::Friend),
+            d.get(aim_assist::Rejection::NoBones),d.get(aim_assist::Rejection::StaleRoot),d.get(aim_assist::Rejection::StaleBones),
+            d.get(aim_assist::Rejection::Offscreen),d.get(aim_assist::Rejection::Range),d.get(aim_assist::Rejection::Area),
+            int(config.countsX!=0 && config.countsY!=0),int(config.dryRun),int(feedback.verified),int(feedback.paused),int(feedback.fault));
+    }
+    if(live.active && (live.proposed.x || live.proposed.y)) {
+        if(config.dryRun)runtime.outputStatus="DRY RUN - no device command";
+        else {
+            const bool sent=trigger::moveRelative(live.proposed.x,live.proposed.y,frame.now+5000,config.outputVerified);
+            runtime.outputStatus=sent?"relative movement submitted":"movement dropped (click priority, feedback, capture, expiry or device)";
+            if(sent && trigger::cfg().showDebug){
+                logLine("[assist-move] t=%llu counts=%+d,%+d error=%.1fpx correction=%.1fpx lead=%.1fms smoothing=%.0fms",
+                    static_cast<unsigned long long>(frame.now),live.proposed.x,live.proposed.y,
+                    live.errorPx,live.correctionPx,live.trackingLeadMs,config.smoothMs);
+            }
+            if(sent && feedback.cameraOnly)runtime.outputCycle.start(frame.camera,frame.now,frame.session,
+                live.proposed.x,live.proposed.y,config.countsX,config.countsY,config.responseMs,frame.commandLimit);
+        }
+    } else runtime.outputStatus="no movement pending";
+    if(feedback.paused||feedback.fault)runtime.outputStatus=feedback.note;
+    if(runtime.calibration.running() || feedback.restoring || (live.active&&!config.dryRun))trigger::serviceMotion();
+}
+
 bool drawDayzFrame() {
     const auto& trig = trigger::cfg();
-    gDzTriggerBoneRange.store(trig.enabled || trig.moduleOpen ? (trig.maxDistM > 0 ? trig.maxDistM : gSettings.dzRange) : 0,
+    gDzTriggerBoneRange.store(trig.enabled || trig.moduleOpen || trig.showRegions ? (trig.maxDistM > 0 ? trig.maxDistM : gSettings.dzRange) : 0,
                               std::memory_order_relaxed);
     if (gDzGone.exchange(false)) {
         logLine("[*] Game or DMA connection lost. Start again from the launcher.");
@@ -2692,6 +3121,8 @@ bool drawDayzFrame() {
     const bool eventMapMatches = gSettings.dzMapAuto || snap.mapId.empty() || snap.mapId == gSettings.dzMap;
     gDzVisibleEvents = eventMapMatches && snap.eventRevision == gDzEventRevision.load(std::memory_order_relaxed) &&
         snap.tUs && nowUs - snap.tUs <= 1500000 ? snap.events : nullptr;
+    gDzVisibleCorpses = eventMapMatches && snap.corpseMapRevision == gDzCorpseMapRevision.load(std::memory_order_relaxed) &&
+        snap.tUs && nowUs - snap.tUs <= 1500000 ? snap.corpses : nullptr;
     if (snap.tUs) tel::time(tel::T_SNAPAGE, nowUs - snap.tUs);
     const bool sameWorld = snap.world && cs.world == snap.world;
     const bool recentPose = sameWorld && dayz_camera::fresh(cs.tUs, nowUs, 250000);
@@ -2710,24 +3141,29 @@ bool drawDayzFrame() {
     const bool haveViewport = placeDmaView();
     const bool gotCam = haveViewport && recentPose && dayz_camera::validLens(cs.c) &&
         dayz_camera::fresh(cs.tUs, nowUs, dayz_camera::kProjectionMaxAgeUs);
+    const dayz_camera::VisualProjection currentVisual{cs.world,cs.source,cs.tUs,cs.c.px,cs.c.py,
+        gView.left,gView.top,gView.right,gView.bottom};
+    const bool holdingVisual = !gotCam && haveViewport && sameWorld &&
+        gDzVisualProjection.canHold(currentVisual,nowUs);
     if (gotCam) {
         const dz::Cam view = dzViewCam(cs, nowUs);
         projectDz(snap, view, me);
+        gDzVisualProjection = currentVisual;
 #ifndef HIRSCHGANGWARE_NO_DIAG
-        static LONG lastWidth = 0, lastHeight = 0;
-        if (lastWidth != gView.right || lastHeight != gView.bottom) {
-            lastWidth = gView.right;
-            lastHeight = gView.bottom;
-            logLine("[cam] overlay viewport %ldx%ld; lens ratio %.5f", lastWidth, lastHeight, cs.c.px / cs.c.py);
+        static RECT lastView{};
+        if (!EqualRect(&lastView, &gView)) {
+            lastView = gView;
+            logLine("[cam] overlay viewport %ldx%ld at (%ld,%ld) on %ldx%ld output; lens ratio %.5f",
+                    gView.right - gView.left, gView.bottom - gView.top, gView.left, gView.top,
+                    gOutputView.right, gOutputView.bottom, cs.c.px / cs.c.py);
         }
 #endif
 
         {
-            static std::vector<trigger::Cand> trigCands;
-            trigCands.clear();
             const float ccx = crosshair::center(gView.left, gView.right);
             const float ccy = crosshair::center(gView.top, gView.bottom);
             for (const Box& b : gBoxes) {
+                if (b.kind != 3) continue; // Existing animal point mode has no humanoid body model.
                 for (int j = 0; j < DJ_Count; ++j) {
                     if (!b.skel.ok[j]) continue;
                     trigger::Cand c;
@@ -2738,10 +3174,19 @@ bool drawDayzFrame() {
                     c.kind = b.kind;
                     c.isFriend = !b.enemy;
                     c.id = b.id;
-                    trigCands.push_back(c);
+                    gDzTriggerRegions.push_back(c);
                 }
             }
-            trigger::update(trigCands, ccx, ccy, true);
+            trigger::removeFriends(gDzTriggerRegions);
+            trigger::update(gDzTriggerRegions, ccx, ccy, true);
+            static uint64_t lastHeadLog = 0;
+            if ((trigger::live().keyHeld || trigger::cfg().showDebug) && nowUs-lastHeadLog>=1000000) {
+                lastHeadLog=nowUs;
+                const auto& probe=trigger::live().head;
+                logLine("[trigger-head] %s; range=%.1fm gap=%.4fm poseAge=%.1fms radius=%.3fpx offset=%.3fpx target=%d bone=%d dwell=%d/%dms limit=%dm",
+                        probe.reason,probe.range,probe.gap,probe.ageMs,probe.radiusPx,probe.offsetPx,
+                        int(trigger::live().target),trigger::live().bone,trigger::live().heldMs,trigger::cfg().delayMs,trigger::cfg().maxDistM);
+            }
             static std::string lastRxSeen;
             if (trigger::cfg().showDebug && trigger::live().lastRx != lastRxSeen) {
                 lastRxSeen = trigger::live().lastRx;
@@ -2770,16 +3215,44 @@ bool drawDayzFrame() {
         }
 #endif
     } else {
-        gBoxes.clear();
-        gDzLootPts.clear();
+        if (!holdingVisual) {
+            gBoxes.clear();
+            gDzLootPts.clear();
+            gDzVisualProjection = {};
+        }
+        gDzTriggerRegions.clear();
 #ifndef HIRSCHGANGWARE_NO_DIAG
         gDzDbgBones.clear();
 #endif
         trigger::update({}, 0.f, 0.f, false);
+        trigger::live().head = {};
+        trigger::live().head.reason = "camera unavailable";
         static std::string lastRxSeen2;
         if (trigger::cfg().showDebug && trigger::live().lastRx != lastRxSeen2) {
             lastRxSeen2 = trigger::live().lastRx;
             if (!lastRxSeen2.empty()) logLine("[trg] rx: %s", lastRxSeen2.c_str());
+        }
+    }
+    // Input/control use their own freshness gate, independently of whether the
+    // stricter display projection accepted this render frame. No new DMA read.
+    DzCamShare controlCamera;
+    {
+        std::lock_guard<std::mutex> lock(gDzCamMx);
+        controlCamera = gDzCamShare;
+    }
+    const uint64_t controlNow = qpcUs();
+    const bool controlWorld = snap.world && controlCamera.world == snap.world;
+    if(haveViewport && controlWorld && dayz_camera::validLens(controlCamera.c) &&
+       dayz_camera::fresh(controlCamera.tUs,controlNow,35000))updateAimAssist(snap,controlCamera);
+    else {
+        aim_assist::runtime().engine.suspend("CAMERA INVALID/STALE");
+        aim_assist::runtime().outputStatus="no movement pending";aim_assist::runtime().cameraAt=0;
+        if(!controlWorld || !haveViewport)gDzAssistDrawRadiusPx=0;
+        if((aim_assist::runtime().calibration.running() || aim_assist::runtime().calibrationStart) &&
+           aim_assist::calibrationSourceLost(controlNow,controlCamera.tUs,controlWorld && haveViewport)){
+            logLine("[assist-setup] Cancelled: sustained camera/world loss (sameWorld=%d ageMs=%.1f)",int(controlWorld),
+                controlCamera.tUs && controlNow>=controlCamera.tUs?double(controlNow-controlCamera.tUs)/1000.:-1.);
+            aim_assist::runtime().calibration.cancel();aim_assist::runtime().calibrationStart=false;trigger::endMotionSetup(false);
         }
     }
     static ULONGLONG lastFps = GetTickCount64();
@@ -2793,13 +3266,14 @@ bool drawDayzFrame() {
     }
 #ifndef HIRSCHGANGWARE_NO_DIAG
     static ULONGLONG lastRlog = lastFps;
-    static unsigned projectionMisses = 0, peakAgeUs = 0;
+    static unsigned projectionMisses = 0, heldVisualFrames = 0, peakAgeUs = 0;
     projectionMisses += !gotCam;
+    heldVisualFrames += holdingVisual;
     if (gotCam) peakAgeUs = std::max(peakAgeUs, unsigned(nowUs - cs.tUs));
     if (now - lastRlog >= 2000) {
-        logLine("[log] render: %d fps, cam %.2f ms, paint %.2f ms, %d boxes; projection misses=%u peak age=%.2f ms",
-                gFps, gDzCamMs.load(), gPaintMs, int(gBoxes.size()), projectionMisses, peakAgeUs / 1000.0);
-        projectionMisses = peakAgeUs = 0;
+        logLine("[log] render: %d fps, cam %.2f ms, paint %.2f ms, %d boxes; projection misses=%u visual holds=%u peak age=%.2f ms regions=%u",
+                gFps, gDzCamMs.load(), gPaintMs, int(gBoxes.size()), projectionMisses, heldVisualFrames, peakAgeUs / 1000.0, trigger::live().regionCount);
+        projectionMisses = heldVisualFrames = peakAgeUs = 0;
         lastRlog = now;
     }
 #endif
@@ -2950,6 +3424,10 @@ constexpr DzIcon kIconLoot[loot::Count] = {
     {"...#...", ".#####.", ".##.##.", "###.###", ".##.##.", ".#####.", "...#..."},
     {"...#...", "..###..", ".#####.", "#######", ".##.##.", ".##.##.", ".##.##."},
     {"...#...", "...#...", "#######", ".#####.", "..###..", ".##.##.", "#.....#"},
+    {"..###..", ".#####.", "#######", "#..#..#", "#######", "#.....#", "#######"},
+    {".###...", "#...#..", "#...#..", ".######", "....#.#", "......#", "......."},
+    {".......", "..###..", ".#####.", "#######", "#######", ".#...#.", "......."},
+    {"...#...", ".#####.", "#..#...", ".#####.", "...#..#", ".#####.", "...#..."},
 };
 
 void drawDzIcon(Canvas& cv, const char* const* icon, int cx, int cy, int cell, COLORREF col) {
@@ -3035,17 +3513,21 @@ float drawRadarView(Canvas& cv, const RECT& area, const Vec3& c, float R, bool f
     for (int pass = 0; pass < 4; ++pass)
     for (const RadarPt& p : gDzRadar.pts) {
         if (layer(p.kind) != pass) continue;
-        if (p.kind == 2 && !gSettings.dzInfected) continue;
+        if ((p.kind == 2 && !gSettings.dzInfected) || (p.kind == 4 && !gSettings.dzVehicles)) continue;
         const int px = int(sx(p.x)), py = int(sy(p.z));
         const bool loot = p.kind >= 10;
-        if (loot && !::loot::visible(gSettings.dzLootCats, p.kind - 10, p.name ? *p.name : std::string())) continue;
+        if (loot && !::loot::mapVisible(gSettings.dzLoot, gSettings.dzLootCats, gSettings.radarStashLootMask(),
+                                      p.kind - 10, p.name ? *p.name : std::string(), gSettings.dzHighValues)) continue;
         const COLORREF col = loot ? dzLootColor(p.kind - 10) : dzKindColor(p.kind, !(p.name && friends::contains(*p.name)));
         int hs = 0;
         if (loot) {
-            const int cell = (p.kind == 10 + LC_Rare) ? entCell : lootCell;
+            const bool highlighted = p.kind == 10 + LC_Rare || ::loot::shown(gSettings.radarStashLootMask(), p.kind - 10);
+            const int cell = highlighted ? entCell : lootCell;
             hs = 7 * cell / 2 + 1;
             if (px - hs < l || px + hs >= r || py - hs < t || py + hs >= b) continue;
-            drawDzIcon(cv, kIconLoot[std::clamp(p.kind - 10, 0, ::loot::Count - 1)], px, py, cell, col);
+            static constexpr DzIcon bitcoinIcon{".#.#...", ".#####.", ".#.#..#", ".#####.", ".#.#..#", ".#####.", ".#.#..."};
+            const bool bitcoin = p.kind == 10 + ::loot::HighValue && p.name && ::loot::bitcoin(*p.name);
+            drawDzIcon(cv, bitcoin ? bitcoinIcon : kIconLoot[std::clamp(p.kind - 10, 0, ::loot::Count - 1)], px, py, cell, col);
         } else {
             const int s = std::max(2, (full ? 2 : 1) * entCell + 1);
             const int w2 = p.kind == 4 ? s + 2 : s;
@@ -3057,7 +3539,8 @@ float drawRadarView(Canvas& cv, const RECT& area, const Vec3& c, float R, bool f
         }
         if (!gSettings.dzRadarNames || !p.name) continue;
         const float d = std::sqrt((p.x - me.x) * (p.x - me.x) + (p.z - me.z) * (p.z - me.z));
-        const bool label = loot ? (p.kind == 10 + LC_Rare || d <= float(std::max(25, gSettings.dzRadarLootLabel))) : p.kind != 2;
+        const bool label = loot ? (p.kind == 10 + LC_Rare || ::loot::shown(gSettings.radarStashLootMask(), p.kind - 10) ||
+                                  d <= float(std::max(25, gSettings.dzRadarLootLabel))) : p.kind != 2;
         if (!label) continue;
         char txt[96];
         if (loot) std::snprintf(txt, sizeof txt, "%s", p.name->c_str());
@@ -3093,7 +3576,7 @@ float drawRadarView(Canvas& cv, const RECT& area, const Vec3& c, float R, bool f
 
 void drawDzRadar(Canvas& cv) {
     const int S = std::clamp(gSettings.dzRadarSize, 110, 900);
-    const RECT area{gView.right - S - 16, gView.top + 16, gView.right - 16, gView.top + 16 + S};
+    const RECT area{gOutputView.right - S - 16, gOutputView.top + 16, gOutputView.right - 16, gOutputView.top + 16 + S};
     drawRadarView(cv, area, gDzRadar.me, float(std::max(25, gSettings.dzRadarRange)), false);
     char scale[32];
     std::snprintf(scale, sizeof scale, "%dm", std::max(25, gSettings.dzRadarRange));
@@ -3101,18 +3584,28 @@ void drawDzRadar(Canvas& cv) {
 }
 
 void drawScene(Canvas& cv) {
-    if (gDma && !gFull) {
+    const clutch::Policy policy{clutch::runtime().active, gSettings.clutch.realBonesOnly};
+    if (policy.extras() && gDma && !gFull) {
         cv.pen(RGB(70, 70, 70), 1);
         cv.rect(gView.left, gView.top, gView.right, gView.bottom);
     }
-    if (gSettings.fps) {
+    if (policy.extras() && gSettings.fps) {
         char fps[24];
         std::snprintf(fps, sizeof fps, "%d FPS", gFps);
-        cv.text(fps, {gView.left + 7, gView.top + 7, gView.right, gView.top + 27}, RGB(1, 1, 1), DT_LEFT | DT_TOP);
-        cv.text(fps, {gView.left + 6, gView.top + 6, gView.right, gView.top + 26}, RGB(255, 220, 80), DT_LEFT | DT_TOP);
+        cv.text(fps, {gOutputView.left + 7, gOutputView.top + 7, gOutputView.right, gOutputView.top + 27}, RGB(1, 1, 1), DT_LEFT | DT_TOP);
+        cv.text(fps, {gOutputView.left + 6, gOutputView.top + 6, gOutputView.right, gOutputView.top + 26}, RGB(255, 220, 80), DT_LEFT | DT_TOP);
     }
     for (const auto& b : gBoxes) {
-        const COLORREF col = dzKindColor(b.kind, b.enemy);
+        const bool realBones = b.skel.ok[DJ_Pelvis] && b.skel.ok[DJ_Neck];
+        if (!policy.entity(b.kind, realBones)) continue;
+        const COLORREF col = b.kind == 1 && b.enemy ? gSettings.enemyColor : dzKindColor(b.kind, b.enemy);
+        const auto caption = [&](const char* text, const RECT& bounds, UINT align) {
+            for (const POINT offset : {POINT{-1, 0}, POINT{1, 0}, POINT{0, -1}, POINT{0, 1}}) {
+                const RECT edge{bounds.left + offset.x, bounds.top + offset.y, bounds.right + offset.x, bounds.bottom + offset.y};
+                cv.text(text, edge, RGB(1, 1, 1), align);
+            }
+            cv.text(text, bounds, col, align);
+        };
         const int l = int(b.x), t = int(b.y), r = int(b.x + b.w), btm = int(b.y + b.h);
         const auto& opt = gSettings;
         if (b.kind >= 3) {
@@ -3120,11 +3613,11 @@ void drawScene(Canvas& cv) {
             cv.rect(l, t, r, btm);
             cv.pen(col, 1);
             cv.rect(l, t, r, btm);
-            if (opt.names) cv.text(b.e.name.c_str(), {l - 80, t - 16, r + 80, t - 1}, col, DT_CENTER | DT_BOTTOM);
+            if (opt.names) caption(b.e.name.c_str(), {l - 80, t - 16, r + 80, t - 1}, DT_CENTER | DT_BOTTOM);
             if (opt.info) {
                 char info[16];
                 std::snprintf(info, sizeof info, "%.0fm", b.dist);
-                cv.text(info, {l - 80, btm + 1, r + 80, btm + 16}, col, DT_CENTER | DT_TOP);
+                caption(info, {l - 80, btm + 1, r + 80, btm + 16}, DT_CENTER | DT_TOP);
             }
             continue;
         }
@@ -3135,20 +3628,20 @@ void drawScene(Canvas& cv) {
             cv.pen(col, 1);
             draw();
         };
-        if (opt.box) outlined([&] { cv.rect(l, t, r, btm); });
-        if (opt.skeleton && b.skel.ok[DJ_Pelvis] && b.skel.ok[DJ_Neck]) {
+        if (policy.extras() && opt.box) outlined([&] { cv.rect(l, t, r, btm); });
+        if (policy.skeleton(opt.skeleton) && realBones) {
             const Skeleton& s = b.skel;
             outlined([&] {
                 for (const auto& bone : dz::kDzSkelBones) {
                     if (!s.ok[bone.first] || !s.ok[bone.second]) continue;
                     cv.line(s.pt[bone.first].x, s.pt[bone.first].y, s.pt[bone.second].x, s.pt[bone.second].y);
                 }
-                if (s.headRadius && s.ok[DJ_Head]) {
-                    const POINT c = s.pt[DJ_Head];
-                    cv.ellipse(c.x - s.headRadius, c.y - s.headRadius, c.x + s.headRadius, c.y + s.headRadius);
-                }
             });
-        } else if (opt.skeleton) {
+            if (s.head.valid && s.ok[DJ_Head]) {
+                cv.pen(col,1);
+                cv.ellipseF(s.head.x,s.head.y,s.head.rx,s.head.ry);
+            }
+        } else if (policy.skeleton(opt.skeleton)) {
             const int bw = r - l, bh = btm - t;
             auto px = [&](int j) { return POINT{LONG(l + kStick[j].nx * bw), LONG(t + kStick[j].ny * bh)}; };
             const int hr = std::max(2, bw / 6);
@@ -3163,14 +3656,57 @@ void drawScene(Canvas& cv) {
             });
         }
 
-        if (opt.names) cv.text(b.e.name.c_str(), {l - 80, t - 16, r + 80, t - 1}, col, DT_CENTER | DT_BOTTOM);
+        if (!policy.extras()) {
+            // Clutch keeps a compact distance label, independent of normal Info.
+            if (std::isfinite(b.dist) && b.dist >= 0) {
+                char distance[24];
+                std::snprintf(distance, sizeof distance, "%.0fm", b.dist);
+                caption(distance, {l - 40, btm + 1, r + 40, btm + 16}, DT_CENTER | DT_TOP);
+            }
+            continue;
+        }
+        if (opt.names) caption(b.e.name.c_str(), {l - 80, t - 16, r + 80, t - 1}, DT_CENTER | DT_BOTTOM);
         if (opt.info) {
             char info[64];
             std::snprintf(info, sizeof info, b.weapon.empty() ? "%.0fm" : "%.0fm  %s", b.dist, b.weapon.c_str());
-            cv.text(info, {l - 80, btm + 1, r + 80, btm + 16}, col, DT_CENTER | DT_TOP);
+            caption(info, {l - 80, btm + 1, r + 80, btm + 16}, DT_CENTER | DT_TOP);
+        }
+        if (opt.dzEspHealth && player_health::valid(b.health)) {
+            const auto hp = player_health::label(b.health);
+            const int y = btm + (opt.info ? 16 : 1);
+            caption(hp.c_str(), {l - 80, y, r + 80, y + 15}, DT_CENTER | DT_TOP);
         }
     }
 
+    const auto drawCrosshair = [&] {
+        if (gSettings.crosshair) {
+            crosshair::draw(gView, gSettings.crosshairStyle, gSettings.crosshairSize, gSettings.crosshairColor,
+                            [&](const RECT& bounds, COLORREF color) { cv.fill(bounds, color); });
+        }
+    };
+    if (!policy.extras()) {
+        drawCrosshair();
+        return;
+    }
+    if(gDma && gSettings.assist.enabled && gSettings.assist.showArea){
+        const float radius=float(gDzAssistDrawRadiusPx>0?gDzAssistDrawRadiusPx:gSettings.assist.radiusPx);
+        cv.pen(RGB(65,170,155),1);
+        cv.ellipseF(crosshair::center(gView.left,gView.right),crosshair::center(gView.top,gView.bottom),
+            radius,radius);
+    }
+    if (trigger::cfg().showRegions) {
+        const float cx = crosshair::center(gView.left, gView.right), cy = crosshair::center(gView.top, gView.bottom);
+        const auto match = trigger::targetAt(trigger::cfg(), gDzTriggerRegions, cx, cy);
+        for (const auto& region : gDzTriggerRegions) {
+            if (!(trigger::cfg().hitMask & (1u << region.bone)) || region.regionSize < 3) continue;
+            const COLORREF ink = match.candidate == &region ? RGB(90, 255, 150) : RGB(70, 145, 170);
+            cv.pen(ink, 1);
+            for (unsigned i = 0; i < region.regionSize; ++i) {
+                const auto a = region.region[i], b = region.region[(i + 1) % region.regionSize];
+                cv.line(int(std::lround(a.x)), int(std::lround(a.y)), int(std::lround(b.x)), int(std::lround(b.y)));
+            }
+        }
+    }
     if (gSettings.dzLoot && !gDzLootPts.empty()) {
         for (const auto& lp : gDzLootPts) {
             const COLORREF lc = dzLootColor(lp.cat);
@@ -3204,9 +3740,25 @@ void drawScene(Canvas& cv) {
     }
 #endif
 
-    if (gSettings.crosshair) {
-        crosshair::draw(gView, gSettings.crosshairStyle, gSettings.crosshairSize, gSettings.crosshairColor,
-                        [&](const RECT& bounds, COLORREF color) { cv.fill(bounds, color); });
+    drawCrosshair();
+    if (gDma && gSettings.fullscreen && gSettings.showAlignmentGuides &&
+        gView.right > gView.left && gView.bottom > gView.top) {
+        const auto marker = [&](float x, float y, int arm, COLORREF color) {
+            const int px = int(std::lround(x)), py = int(std::lround(y));
+            cv.pen(RGB(1, 1, 1), 5);
+            cv.line(px - arm, py, px + arm, py);
+            cv.line(px, py - arm, px, py + arm);
+            cv.pen(color, 2);
+            cv.line(px - arm, py, px + arm, py);
+            cv.line(px, py - arm, px, py + arm);
+        };
+        const float w = float(gView.right - gView.left), h = float(gView.bottom - gView.top);
+        const float cx = crosshair::center(gView.left, gView.right), cy = crosshair::center(gView.top, gView.bottom);
+        marker(cx, cy, 16, RGB(255, 120, 240));
+        marker(cx - w * 0.4f, cy, 9, RGB(60, 240, 225));
+        marker(cx + w * 0.4f, cy, 9, RGB(60, 240, 225));
+        marker(cx, cy - h * 0.4f, 9, RGB(60, 240, 225));
+        marker(cx, cy + h * 0.4f, 9, RGB(60, 240, 225));
     }
 }
 
@@ -3263,6 +3815,17 @@ PanelInfo espInfo() {
 void destroyRadarScreen();
 
 void stopEsp() {
+    aim_assist::runtime().outputCycle.reset();
+    aim_assist::runtime().calibration.cancel();aim_assist::runtime().calibrationStart=false;trigger::endMotionSetup(false);
+    aim_assist::runtime().hotkey.cancelBinding();
+    aim_assist::runtime().engine.suspend("STOPPED");
+    aim_assist::runtime().outputStatus="no movement pending";
+    aim_assist::runtime().cameraAt=0;
+    gAssistBoneRange.store(0,std::memory_order_relaxed);
+    clutch::runtime().cancelBinding();
+    gClutchBones.store(false, std::memory_order_relaxed);
+    trigger::setRemoteInputNeeded(false);
+    trigger::resetRemoteInput();
     if (gRun == Run::Attaching) {
         if (gCancel) *gCancel = true;
         gRun = Run::Stopping;
@@ -3300,6 +3863,9 @@ void stopEsp() {
     webmap::clear();
     ++gDzEventRevision;
     gDzVisibleEvents.reset();
+    ++gDzCorpseMapRevision;
+    gDzVisibleCorpses.reset();
+    gDzCorpseTracker.clear();
     gDzEntKind.clear();
     gDzEntPos.clear();
     gDzEntVs.clear();
@@ -3307,13 +3873,18 @@ void stopEsp() {
     gDzEntPosUs.clear();
     gDzEntFwd.clear();
     gDzWebTrackIds.clear();
+    gDzWebTrackNetIds.clear();
     gDzEntName.clear();
     gDzEntChain.clear();
     gDzEntJointOfs.clear();
+    gDzEntJointUs.clear();
     gDzEntReadUs.clear();
     gDzEntBoneUs.clear();
     gDzEntDead.clear();
     { std::lock_guard<std::mutex> lk(gDzCamMx); gDzCamShare = DzCamShare{}; }
+    gDzVisualProjection = {};
+    gDzAssistDrawRadiusPx = 0;
+    gSettings.showAlignmentGuides = false;
     gDzLootVs.clear();
     gDzLootPos.clear();
     gDzLootName.clear();
@@ -3400,6 +3971,7 @@ void syncRadarScreen() {
         if (!detected.empty() && gSettings.dzMapAuto && gSettings.dzMap != detected) {
             gSettings.dzMap = detected;
             ++gDzEventRevision;
+            gDzVisibleCorpses.reset();
             gDzVisibleEvents.reset();
             saveSettings(gSettings);
         }
@@ -3424,6 +3996,7 @@ void syncRadarScreen() {
 
     radar::Frame fr;
     fr.events = gDzVisibleEvents;
+    fr.corpses = gDzVisibleCorpses;
     fr.ok = gDzRadar.ok;
     if (fr.ok) {
         fr.meX = gDzRadar.me.x;
@@ -3431,6 +4004,7 @@ void syncRadarScreen() {
         fr.fwdX = gDzRadar.fwd.x;
         fr.fwdZ = gDzRadar.fwd.z;
         fr.meName = gDzMeNameDraw;
+        fr.meHealth = gDzRadarSnap.meHealth;
         fr.mapBase = dzMapBase(gSettings.dzMap);
         fr.mapSize = dzMapSize(gSettings.dzMap);
         const Vec3& me = gDzRadar.me;
@@ -3469,6 +4043,7 @@ void syncRadarScreen() {
                 }
                 dot.label = txt;
             }
+            if (p.kind == 1) dot.health = p.health;
             if (!isLoot && p.name) dot.name = *p.name;
             fr.dots.push_back(std::move(dot));
         }
@@ -3491,18 +4066,37 @@ void syncRadarScreen() {
     radar::Config cfg;
     cfg.webmap = gSettings.webmap;
     cfg.events = gSettings.dzRadarEvents;
+    cfg.corpses = gSettings.dzRadarCorpses;
+    cfg.health = gSettings.dzRadarHealth;
+    cfg.healthStatus = gDzRadarSnap.healthStatus;
     cfg.loot = gSettings.dzLoot;
     cfg.lootMask = gSettings.dzLootCats & loot::kAll;
+    cfg.stashLootMask = gSettings.dzRadarStashLoot;
+    cfg.stashLootEnabled = gSettings.dzRadarStashLootEnabled;
+    cfg.highValues = gSettings.dzHighValues;
     cfg.filter = loot::filter();
     cfg.headings = gSettings.dzRadarHeadings;
     cfg.headingLen = gSettings.dzRadarHeadingLen;
     cfg.esp.skeleton = gSettings.skeleton;
+    cfg.esp.clutch = gSettings.clutch;
+    cfg.esp.assist = gSettings.assist;
+    cfg.esp.clutchActive = clutch::runtime().active;
+    cfg.esp.clutchReady = clutch::runtime().ready;
+    cfg.esp.clutchBinding = clutch::runtime().binding;
+    const auto& clutchInput = clutch::runtime().lastInput();
+    cfg.esp.clutchOverLan = clutchInput.pid && clutchInput.transport == dma_keyboard::Transport::Lan;
+    if (cfg.esp.clutchOverLan && clutch::bindable(gSettings.clutch.key)) {
+        const auto key = unsigned(gSettings.clutch.key);
+        cfg.esp.clutchKeyHeld = dma_keyboard::down(clutchInput.bits, key);
+        cfg.esp.clutchEdges = clutchInput.edges[key];
+    }
     cfg.esp.box = gSettings.box;
     cfg.esp.names = gSettings.names;
     cfg.esp.distance = gSettings.info;
     cfg.esp.fps = gSettings.fps;
     cfg.esp.uncapped = gSettings.uncapped;
     cfg.esp.held = gSettings.dzHeld;
+    cfg.esp.health = gSettings.dzEspHealth;
     cfg.esp.valuables = gSettings.dzLootValuables;
     cfg.esp.minimap = gSettings.dzRadar;
     cfg.esp.minimapSize = gSettings.dzRadarSize;
@@ -3511,6 +4105,10 @@ void syncRadarScreen() {
     cfg.esp.crosshairSize = gSettings.crosshairSize;
     cfg.esp.crosshairStyle = gSettings.crosshairStyle;
     cfg.esp.crosshairColor = gSettings.crosshairColor;
+    cfg.esp.videoAlignment = gSettings.videoAlignment;
+    cfg.esp.fullscreenDma = gDma && gFull;
+    cfg.esp.showAlignmentGuides = gSettings.showAlignmentGuides;
+    cfg.esp.enemyColor = gSettings.enemyColor;
     cfg.animals = gSettings.dzAnimals;
     cfg.vehicles = gSettings.dzVehicles;
     cfg.infected = gSettings.dzInfected;
@@ -3550,7 +4148,6 @@ void syncRadarScreen() {
     if (cfg.webmapChanged) {
         gSettings.webmap = cfg.webmap;
         updateWebmapReaders();
-        webmap::configure(gSettings.webmap, exeDir());
         saveSettingsSoon();
     }
     if (cfg.openWebmap) {
@@ -3568,8 +4165,17 @@ void syncRadarScreen() {
         SetForegroundWindow(gPanel);
     }
     if (cfg.changed) {
+        gSettings.clutch = clutch::validated(cfg.esp.clutch);
+        const bool enablingAssistOutput=gSettings.assist.dryRun && !cfg.esp.assist.dryRun;
+        gSettings.assist = aim_assist::applyMenuSettings(gSettings.assist,cfg.esp.assist);
+        if(enablingAssistOutput){aim_assist::runtime().hotkey.reset();aim_assist::runtime().engine.reset();}
+        aim_assist::runtime().hotkey.configure({gSettings.assist.enabled,gSettings.assist.key,clutch::Activation::Hold,false});
+        clutch::runtime().configure(gSettings.clutch);
         gSettings.dzLoot = cfg.loot;
         gSettings.dzLootCats = cfg.lootMask;
+        gSettings.dzRadarStashLoot = cfg.stashLootMask;
+        gSettings.dzRadarStashLootEnabled = cfg.stashLootEnabled;
+        gSettings.dzHighValues = cfg.highValues;
         loot::setFilter(cfg.filter);
         const loot::Filter fl = loot::filter();
         gSettings.dzFilterMode = fl.mode;
@@ -3591,11 +4197,17 @@ void syncRadarScreen() {
         gSettings.crosshairSize = cfg.esp.crosshairSize;
         gSettings.crosshairStyle = cfg.esp.crosshairStyle;
         gSettings.crosshairColor = cfg.esp.crosshairColor;
+        gSettings.videoAlignment = overlay_viewport::validated(cfg.esp.videoAlignment);
+        gSettings.showAlignmentGuides = cfg.esp.showAlignmentGuides;
+        gSettings.enemyColor = cfg.esp.enemyColor;
         gSettings.dzAnimals = cfg.animals;
         gSettings.dzVehicles = cfg.vehicles;
         gSettings.dzInfected = cfg.infected;
         gSettings.dzRadarNames = cfg.names;
         gSettings.dzRadarEvents = cfg.events;
+        gSettings.dzRadarCorpses = cfg.corpses;
+        gSettings.dzRadarHealth = cfg.health;
+        gSettings.dzEspHealth = cfg.esp.health;
         updateWebmapReaders();
         gSettings.dzRadarLootLabel = cfg.lootLabelRange;
         gSettings.dzRadarMarker = cfg.markerScale;
@@ -3604,13 +4216,51 @@ void syncRadarScreen() {
         if (cfg.mapAuto && !gSettings.dzMapAuto) gDzMapRedetect = true;
         if (gSettings.dzMap != cfg.map || gSettings.dzMapAuto != cfg.mapAuto) {
             ++gDzEventRevision;
+            ++gDzCorpseMapRevision;
             gDzVisibleEvents.reset();
+            gDzVisibleCorpses.reset();
         }
         gSettings.dzMapAuto = cfg.mapAuto;
         gSettings.dzMap = cfg.map;
         gSettings.dzMapTopo = cfg.mapTopo;
         gSettings.dzMapHigh = cfg.mapHigh;
         saveSettingsSoon();
+    }
+    if (cfg.esp.clutchCancel) clutch::runtime().cancelBinding();
+    if (cfg.esp.clutchBind) {
+        aim_assist::runtime().hotkey.cancelBinding();
+        aim_assist::runtime().engine.reset();
+        trigger::stopCapture();
+        clutch::runtime().beginBinding();
+    }
+    if(cfg.esp.assistCancel) {
+        aim_assist::runtime().hotkey.cancelBinding();
+        aim_assist::runtime().engine.reset();
+    }
+    if(cfg.esp.assistBind) {
+        if(trigger::capturing())trigger::stopCapture();
+        if(clutch::runtime().binding)clutch::runtime().cancelBinding();
+        aim_assist::runtime().hotkey.beginBinding();
+        aim_assist::runtime().engine.reset();
+    }
+    if(cfg.esp.assistSetupCancel || cfg.esp.assistSetupReset){
+        aim_assist::runtime().calibration.cancel();aim_assist::runtime().calibrationStart=false;
+        aim_assist::runtime().resumeLiveAfterSetup=false;
+        trigger::endMotionSetup(false);aim_assist::runtime().engine.reset();
+    }
+    if(cfg.esp.assistSetupReset){
+        auto& assist=gSettings.assist;
+        auto& runtime=aim_assist::runtime();
+        const int slot=assist.setupScoped?aim_assist::activeView(assist,runtime.camera):0;
+        if(!assist.setupScoped || (slot>0 && aim_assist::fresh(runtime.cameraAt,qpcUs(),35000))){
+            aim_assist::saveView(assist,slot,{});
+            assist.dryRun=true;runtime.calibration.reset();saveSettingsSoon();
+        }
+    }
+    if(cfg.esp.assistSetupStart && !cfg.esp.assistSetupReset){
+        auto& runtime=aim_assist::runtime();
+        runtime.resumeLiveAfterSetup=cfg.esp.assistSetupResumeLive;
+        runtime.calibrationStart=true;
     }
     if (wantShow && !want) {
         gSettings.dzRadarScreen = false;
@@ -3817,10 +4467,15 @@ void startEsp() {
             }
             if (*cancel) return;
             if (dma) {
+                logLine("[input] PCIe transport: target process attached");
                 const uint64_t before = qpcUs();
-                const bool keyboardReady = res->proc->prepareRemoteKeys();
-                logLine("[log] PCIe keyboard setup before capture: %s (%.1f ms)",
-                        keyboardReady ? "ready" : "unavailable", double(qpcUs() - before) / 1000.0);
+                std::string keyboardDetail;
+                const bool keyboardReady = res->proc->prepareRemoteKeys(keyboardDetail);
+                logLine("[input] PCIe keyboard setup before capture: %s (%.1f ms) %s",
+                        keyboardReady ? "ready" : "unavailable", double(qpcUs() - before) / 1000.0,
+                        keyboardDetail.c_str());
+                if (!keyboardReady)
+                    logLine("[input] PCIe keyboard sampling unavailable for this capture session");
             }
             if (*cancel) return;
             Image img;
@@ -4021,9 +4676,7 @@ int main(int argc, char** argv) {
 #ifndef HIRSCHGANGWARE_NO_DIAG
     openLog();
     trigger::setLog([](const char* s) { logLine("%s", s); });
-    webmap::configure(gSettings.webmap, exeDir());
     updateWebmapReaders();
-    trigger::setRemoteKeys([] { return gProc ? gProc->remoteKeySample() : dma_keyboard::Sample{}; });
     installCrashHandlers();
     DeleteFileA((exeDir0() + "\\HirschgangWare_old.exe").c_str());
 #endif
@@ -4053,6 +4706,11 @@ int main(int argc, char** argv) {
         logLine("[-] could not create the panel (error %lu)", GetLastError());
         return 1;
     }
+    trigger::setRemoteKeys([] {
+        const auto pcie = gProc ? gProc->remoteKeySample() : dma_keyboard::Sample{};
+        return pcie.pid ? pcie : lan_keyboard::sample();
+    });
+    lan_keyboard::start(exeDir() + "lan-keyboard-receiver.ini", [](const char* s) { logLine("%s", s); });
 
 #ifndef HIRSCHGANGWARE_NO_DIAG
     bool updating = false;
@@ -4086,7 +4744,44 @@ int main(int argc, char** argv) {
             tabWas = tabDown;
         }
         if (gRun == Run::Running && gOverlay) {
+            auto& clutchState = clutch::runtime();
+            clutchState.configure(gSettings.clutch);
+            gClutchBones.store(gSettings.clutch.enabled && clutch::bindable(gSettings.clutch.key), std::memory_order_relaxed);
+            auto& assistState=aim_assist::runtime();
+            assistState.hotkey.configure({gSettings.assist.enabled,gSettings.assist.key,clutch::Activation::Hold,false});
+            const auto& assist=gSettings.assist;
+            const int assistRange=assist.enabled && clutch::bindable(assist.key)?
+                int(std::ceil(std::max(assist.maxRange,assist.scoped.maxRange))):0;
+            gAssistBoneRange.store(assistRange,std::memory_order_relaxed);
+            trigger::setRemoteInputNeeded(gDma && (gSettings.clutch.enabled || clutchState.binding || gSettings.assist.enabled || assistState.hotkey.binding));
             trigger::pollInputs();
+            const auto sharedKeys = trigger::remoteSample();
+            const auto clutchKeys = gSettings.clutch.enabled || clutchState.binding
+                ? clutch::mainPcInput(lan_keyboard::sample(), sharedKeys, gDma) : dma_keyboard::Sample{};
+            const auto clutchKey = unsigned(gSettings.clutch.key);
+            const auto clutchEdges = dma_keyboard::edgesSince(clutchState.lastInput(), clutchKeys, clutchKey);
+            clutchState.update(clutchKeys, true, trigger::capturing(),
+                               (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0);
+            if (clutchEdges.pressed || clutchEdges.released) {
+                logLine("[clutch] LAN vk=%u down=+%u up=+%u active=%d", clutchKey, clutchEdges.pressed,
+                        clutchEdges.released, int(clutchState.active));
+            }
+            assistState.hotkey.update(gDma ? sharedKeys : dma_keyboard::Sample{},gDma,
+                                     trigger::capturing() || clutchState.binding,(GetAsyncKeyState(VK_ESCAPE)&0x8000)!=0);
+            if(assistState.hotkey.boundKey) {
+                gSettings.assist.key=assistState.hotkey.boundKey;
+                assistState.hotkey.boundKey=0;
+                assistState.hotkey.configure({gSettings.assist.enabled,gSettings.assist.key,clutch::Activation::Hold,false});
+                saveSettingsSoon();
+            }
+            if (clutchState.boundKey) {
+                gSettings.clutch.key = clutchState.boundKey;
+                logLine("[clutch] bound vk=%d source=%s", gSettings.clutch.key,
+                        clutchKeys.transport == dma_keyboard::Transport::Lan ? "LAN" : "PCIe");
+                clutchState.boundKey = 0;
+                clutchState.configure(gSettings.clutch);
+                saveSettingsSoon();
+            }
             runFrame();
             if (!gGpu && !gSettings.uncapped && FAILED(DwmFlush())) Sleep(5);
         } else {
@@ -4094,6 +4789,7 @@ int main(int argc, char** argv) {
         }
     }
     stopEsp();
+    lan_keyboard::stop();
     webmap::shutdown();
     flushSettings(true);
     if (fineTimer) timeEndPeriod(1);

@@ -33,6 +33,7 @@ public:
     virtual bool readable(uintptr_t addr) const = 0;
     virtual std::vector<Region> regions(uint64_t maxAddr) const = 0;
     virtual bool alive() const = 0;
+    virtual const char* aliveDetail() const { return "OS process handle"; }
 
     template <class T>
     bool read(uintptr_t addr, T& out) const { return read(addr, &out, sizeof(T)); }
@@ -46,7 +47,7 @@ public:
     virtual size_t readMany(std::vector<ReadReq>& reqs) const;
 
     virtual void maintain() {}
-    virtual bool prepareRemoteKeys() { return false; }
+    virtual bool prepareRemoteKeys(std::string& detail) { detail = "no keyboard provider"; return false; }
     virtual dma_keyboard::Sample remoteKeySample() const { return {}; }
 
     bool readPtr(uintptr_t addr, uint32_t ptrSize, uint64_t& out) const;

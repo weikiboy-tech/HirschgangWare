@@ -55,15 +55,87 @@ values keep their meaning. For example,
 `webmap_release=7` publishes the current map and own marker with heading.
 The map bit is required for all live data, and own position is required for
 heading. Loot also requires the local loot reader and respects its category
-and name filters. The local infected, animal and vehicle visibility settings also apply to their released layers. Browser filters only hide already released markers.
+and name filters. The local infected and animal visibility settings also apply to their released layers. Browser filters only hide already released markers.
 Server positions outside the selected world's bounds and nonfinite positions
 are discarded. The own position is derived from the game snapshot. Friend
 markers use the same name-based list as the local radar and update in all
 connected browsers. A valid heading is drawn as a short line. **Own heading**
 enables that line and Heading-Up for the own marker.
 
+**Backpacks, vehicle keys & stashes** in the desktop **Loot** menu shows
+these three categories even while ordinary **Ground loot** is off. It is
+enabled by default and saved locally. When Webmap and **Publish current
+map** are enabled, the same switch shares these markers with connected
+viewers (release bit 8192 mirrors the desktop setting).
+Viewers can enable or disable **Rucksäcke, Fahrzeugschlüssel & Stashes**
+under **Ebenen** independently of other viewers. The browser remembers
+their choice. The WebRadar accepts up to 512 markers on this layer.
+The small expand button beside this switch opens the three individual
+filters on both the desktop and the WebRadar. The group switch remembers
+the last individual choices. The host's choices determine which types
+are transmitted. Browser filters hide those types for that viewer.
+The browser draws the backpack, key, and stash as small icons. The live
+packet includes their coordinates and types.
+
+**Loot → Vehicles + Covered** changes both the **Covered Vehicles** loot
+category and **Players & World → Vehicles** together. The two original
+controls are available individually. The WebRadar shares each enabled
+type when the current map is published. Covered markers carry
+`covered: true` in the shared vehicle layer.
+The browser's **Ebenen → Fahrzeuge** switch hides or shows both types
+as car icons. Covered vehicles remain available with ordinary Ground Loot off.
+
+Markers come from the client’s world-object and ground-loot snapshots. A
+backpack behind foliage is still a backpack. The reader also recognizes
+`UndergroundStash` and `HiddenStash` objects when the client exposes their
+class and position. Server-specific classes can be assigned in
+`dayz_loot_cats.txt` with `stash ClassName`, `vehiclekey ClassName` or
+`bag ClassName`. Reload by restarting the launcher. Stash contents and
+objects outside the client’s loaded tables are outside this data path.
+
 **Player names** shares available in-game names with authorized browsers for
-the Tracking dropdown and marker captions. **Held items** independently shares
+the Tracking dropdown and marker captions.
+The `namesShared` field reports this host release. The browser explains a
+missing release, disabled captions or unresolved player identities. See
+[Player-name association](PLAYER_NAMES.md) for validation and live checks.
+
+**Als meinen Spieler speichern** stores the selected tracking target in the
+browser's local storage. The saved player stays selected while absent.
+An existing marker ID is preferred. If that ID changes, a unique visible
+player with the saved exact name can be selected automatically. Name
+matching needs the host's Player names release. Duplicate visible names
+leave the saved selection waiting. Follow and rotation resume according
+to the viewer's saved settings once the target becomes visible.
+The choice is scoped to that browser and WebRadar address.
+
+**Loot → High Valuables** is enabled by default and publishes its own
+`highValues` layer (release bit 16384), including when regular Ground Loot
+is off. Each browser can hide this layer. Small outlined cash symbols have
+fixed colours and carry no captions or pulse animation.
+Bitcoin alone uses a small gold coin with a Bitcoin B symbol on both maps.
+The web layer carries only `bitcoin:true` for that distinction; other value
+items retain the cash icon. The High Values release/filter controls both.
+
+The 12 exact classes in `src/high_value.h` are restricted to sellable value
+items from [Ground Zero's trader data](https://groundzerodayz.co/prices),
+dated November 2, 2026. The previous price-based selection also included
+weapons, armor, crafting/building items and cannabis; these are excluded now.
+The existing `dayz_rare.txt` classification remains independent.
+The High Values list now requires a listed maximum sale price **strictly
+above 50,000 rubles**. It excludes exactly 50,000 as well as cheaper items;
+for example USB collectibles (10,000), diamonds (35,000) and large paintings
+(50,000) no longer belong to this layer. These are static trader prices,
+not an estimate of dynamic player-market prices. Bitcoin keeps its dedicated
+icon and recognition rule.
+
+[Ground Zero documents physical Bitcoin](https://groundzerodayz.co/guides/bitcoin-mining).
+Its precise ground-item class is still unverified on the live session.
+As a provisional rule, the complete name `Bitcoin` or a final
+`_Bitcoin` token is recognized, while mining-part names are excluded.
+For another class, add an explicit `highvalue ClassName` rule in
+`dayz_loot_cats.txt` and restart the launcher.
+
+**Held items** independently shares
 the same held-item names used by the desktop radar. The browser's **Labels**
 switch controls all captions. **Spielernamen auf Karte** and **Waffen auf
 Karte** independently control the two player lines and are saved per browser.
@@ -219,6 +291,26 @@ outside the repository.
 
 ## Verification
 
+The map area shows a branded Hirschgang waiting screen until the WebSocket
+has delivered a valid live packet with a published map. Connection loss or a
+non-live packet hides the map, controls and markers; receipt of live data
+restores the view without resetting browser preferences. Reconnect remains
+automatic. The screen uses the bundled logo, supports reduced motion and is
+included in fullscreen mode. A silent socket uses the existing 8-second
+watchdog; an explicit close/error switches immediately. If the site cannot
+load on the first visit, the browser/Cloudflare error page remains outside
+this UI's control.
+
+Special ground-loot collection includes backpacks, vehicle keys, stashes,
+covered vehicles and High Valuables from both the loot table and the near/far
+object tables. Both maps consume this shared snapshot without a 150 m distance
+cutoff. The overlay's special-item distance has a 1000 m minimum, even when its
+ordinary loot distance is smaller. Disabled categories and web releases still
+apply. This does not extend the game's object replication distance: an item
+absent from every client table cannot be displayed. Verify an identified item
+at 50, 200, 500 and 1000 m on the live server in both maps; table availability at
+1000 m has not been established by the offline fixtures.
+
 Run `tests\build_webmap_test.bat` and `node tests/webmap_browser.mjs` from the
 repository root for the Tracking browser test. Set `WEBMAP_TEST_CHROME` to the
 Chrome executable if it is installed elsewhere. The test opens two isolated
@@ -254,3 +346,10 @@ gestures, and an authenticated external Cloudflare tunnel still need an
 end-to-end test. The MSVC batch build was used on this machine.
 
 The launcher scripts now open the launcher directly. An in-flight attach must release the previous DMA session before Start becomes available again.
+
+Duffel/Duffle bag class stems (including GZ-prefixed forms) use the backpack
+category and icon. HiddenStash variants and GZ_Safe (including variants other
+than key/kit classes) use the stash category and icon. Both existing subfilters
+and host releases apply. GZ_Safe is listed by the server's trader data; the exact
+Ground Zero random-loot Duffel/Safe class still needs a live sample. Unknown
+mod classes can be mapped with explicit bag/stash rules in dayz_loot_cats.txt.

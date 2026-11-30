@@ -3,7 +3,9 @@
 #include "radar.h"
 #include "brand.h"
 #include "friends.h"
+#include "lan_keyboard.h"
 #include "trigger.h"
+#include "clock.h"
 
 #include <windowsx.h>
 
@@ -78,7 +80,7 @@ constexpr COLORREF Survivor = RGB(255, 60, 60), Infected = RGB(255, 160, 40), An
 
 constexpr float kSide = 288.f;
 
-enum { kGlyphPerson = 100, kGlyphPaw, kGlyphCar };
+enum { kGlyphPerson = 100, kGlyphPaw, kGlyphCar, kGlyphBitcoin };
 
 HWND gWnd = nullptr;
 ComPtr<ID3D11Device> gDev;
@@ -255,6 +257,13 @@ void setMapSampler(const ImDrawList*, const ImDrawCmd*) {
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE && aim_assist::runtime().calibration.running()) {
+        aim_assist::runtime().calibration.cancel();aim_assist::runtime().calibrationStart=false;
+        trigger::endMotionSetup(false);return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE && aim_assist::runtime().hotkey.cancelEscape()) return 0;
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE && clutch::runtime().cancelEscape()) return 0;
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && wp == VK_ESCAPE && trigger::cancelCaptureEscape()) return 0;
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return true;
     const bool imguiMouse = gImguiReady && ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse;
     auto zoom = [](float f) { gZoom = std::clamp(int(float(gZoom) * f), 25, 8000); };
@@ -558,6 +567,36 @@ void drawGlyph(ImDrawList* dl, ImVec2 c, float s, int glyph, ImU32 col, ImU32 bg
             g.rect(-0.62f, -0.1f, 0.62f, 0.82f, col);
             g.rect(-0.18f, 0.32f, 0.18f, 0.82f, bg);
             break;
+        case loot::Stash:
+            g.rect(-0.8f, -0.55f, 0.8f, 0.65f, col, 0.12f);
+            g.line(-0.8f, -0.08f, 0.8f, -0.08f, bg, stroke);
+            g.rect(-0.18f, -0.19f, 0.18f, 0.14f, bg);
+            break;
+        case loot::VehicleKey:
+            g.ring(-0.45f, 0, 0.36f, col, stroke);
+            g.line(-0.08f, 0, 0.86f, 0, col, stroke);
+            g.line(0.63f, 0, 0.63f, 0.43f, col, stroke);
+            break;
+        case loot::CoveredVehicle:
+            g.poly({{-0.92f, 0.45f}, {-0.85f, -0.1f}, {-0.47f, -0.66f}, {0.42f, -0.66f},
+                    {0.77f, -0.2f}, {0.94f, 0.45f}}, col);
+            g.line(-0.65f, 0.06f, 0.67f, 0.06f, bg, stroke);
+            g.circle(-0.54f, 0.48f, 0.19f, col);
+            g.circle(0.54f, 0.48f, 0.19f, col);
+            break;
+        case kGlyphBitcoin:
+            g.ring(0, 0, 1.f, col, stroke * .75f);
+            g.line(-.25f, -.65f, -.25f, .65f, col, stroke * .75f);
+            g.line(-.07f, -.65f, -.07f, .65f, col, stroke * .75f);
+            g.line(-.4f, -.45f, .08f, -.45f, col, stroke * .75f);
+            dl->AddBezierCubic(g.P(.08f, -.45f), g.P(.72f, -.45f), g.P(.72f, 0), g.P(-.25f, 0), col, stroke * .75f);
+            dl->AddBezierCubic(g.P(-.25f, 0), g.P(.72f, 0), g.P(.72f, .45f), g.P(-.4f, .45f), col, stroke * .75f);
+            break;
+        case loot::HighValue:
+            dl->AddBezierCubic(g.P(.5f, -.48f), g.P(-.4f, -.9f), g.P(-.8f, 0), g.P(0, -.05f), col, stroke);
+            dl->AddBezierCubic(g.P(0, -.05f), g.P(.8f, 0), g.P(.4f, .9f), g.P(-.5f, .48f), col, stroke);
+            g.line(0, -.95f, 0, .95f, col, stroke);
+            break;
         case loot::Rare: {
             ImVec2 v[10];
             for (int i = 0; i < 10; ++i) {
@@ -645,7 +684,7 @@ Counts countDots(const Frame& f, const Config& cfg, bool names) {
             case Icon::Loot:
                 if (d.cat >= 0 && d.cat < loot::Count) ++n.cat[d.cat];
                 ++n.lootTotal;
-                if (loot::visible(cfg.lootMask, d.cat, d.label)) ++n.lootShown;
+                if (loot::mapVisible(cfg.loot, cfg.lootMask, cfg.activeStashLootMask(), d.cat, d.label, cfg.highValues)) ++n.lootShown;
                 if (names && !d.label.empty()) ++n.names[d.label];
                 break;
             case Icon::Survivor: ++n.survivors; break;
@@ -773,7 +812,7 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
     struct Lab {
         ImVec2 at;
         ImU32 col;
-        const std::string* text;
+        std::string text;
     };
     struct Hit {
         ImVec2 p;
@@ -786,8 +825,8 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
     for (int pass = 0; pass < 4; ++pass)
         for (const Dot& d : f.dots) {
             if (order(d.icon) != pass) continue;
-            if (d.icon == Icon::Infected && !cfg.infected) continue;
-            if (d.icon == Icon::Loot && !loot::visible(cfg.lootMask, d.cat, d.label)) continue;
+            if ((d.icon == Icon::Infected && !cfg.infected) || (d.icon == Icon::Vehicle && !cfg.vehicles)) continue;
+            if (d.icon == Icon::Loot && !loot::mapVisible(cfg.loot, cfg.lootMask, cfg.activeStashLootMask(), d.cat, d.label, cfg.highValues)) continue;
             const float px = sx(d.x), py = sy(d.z);
             if (px < left - 12 || px >= w + 12 || py < -12 || py >= h + 12) continue;
             const ImVec2 c(px, py);
@@ -795,6 +834,11 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
             switch (d.icon) {
                 case Icon::Loot: {
                     const ImU32 col = col32(loot::info(d.cat).color);
+                    if (d.cat == loot::HighValue) {
+                        r = 6.f * scale;
+                        drawGlyph(dl, c, r, loot::bitcoin(d.label) ? kGlyphBitcoin : d.cat, col, th::Edge);
+                        break;
+                    }
                     const bool rare = d.cat == loot::Rare;
                     if (rare) {
                         const float pulse = 0.5f + 0.5f * std::sin(t * 3.5f);
@@ -836,19 +880,25 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
                     break;
             }
             hits.push_back({c, r, &d});
-            if (!cfg.names || d.label.empty()) continue;
-            if (d.icon == Icon::Loot && d.cat != loot::Rare) {
+            const bool hp = cfg.health && d.icon == Icon::Survivor && player_health::valid(d.health);
+            std::string text = cfg.names ? d.label : std::string();
+            if (hp) {
+                if (!text.empty()) text += "\n";
+                text += player_health::label(d.health);
+            }
+            if (text.empty()) continue;
+            if (d.icon == Icon::Loot && d.cat != loot::Rare && !loot::shown(cfg.activeStashLootMask(), d.cat)) {
                 const float dx = d.x - f.meX, dz = d.z - f.meZ;
                 if (dx * dx + dz * dz > float(cfg.lootLabelRange) * float(cfg.lootLabelRange)) continue;
             }
             const ImU32 lc = d.icon == Icon::Loot ? col32(loot::info(d.cat).color) : col32(d.color);
-            labels.push_back({ImVec2(px + r + 6, py - 8.f), lc, &d.label});
+            labels.push_back({ImVec2(px + r + 6, py - 8.f), lc, std::move(text)});
         }
 
     std::vector<ImVec4> taken;
     for (auto it = labels.rbegin(); it != labels.rend(); ++it) {
         const Lab& L = *it;
-        const ImVec2 sz = textSize(gFont, 13.f, L.text->c_str());
+        const ImVec2 sz = textSize(gFont, 13.f, L.text.c_str());
         const ImVec4 rc(L.at.x - 4, L.at.y - 2, L.at.x + sz.x + 5, L.at.y + sz.y + 2);
         bool clash = false;
         for (const ImVec4& tk : taken)
@@ -860,7 +910,7 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
         taken.push_back(rc);
         dl->AddRectFilled(ImVec2(rc.x, rc.y), ImVec2(rc.z, rc.w), IM_COL32(12, 14, 18, 215), 4.f);
         dl->AddRectFilled(ImVec2(rc.x, rc.y), ImVec2(rc.x + 3.f, rc.w), L.col, 4.f, ImDrawFlags_RoundCornersLeft);
-        dl->AddText(gFont, 13.f, L.at, th::Text, L.text->c_str());
+        dl->AddText(gFont, 13.f, L.at, th::Text, L.text.c_str());
     }
 
     if (cfg.events && f.events) for (const auto& event : *f.events) {
@@ -875,6 +925,53 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
         if (cfg.names)
             haloText(dl, gBold, 13.f, ImVec2(px + r + 5.f, py - 7.f), col, radar_event::label(event.kind));
     }
+
+    static std::unordered_map<uint32_t, uint64_t> hiddenCorpses;
+    static uint32_t firstCorpseClick = 0;
+    static uint64_t firstCorpseClickAt = 0;
+    const uint64_t corpseNow = GetTickCount64();
+    for (auto it = hiddenCorpses.begin(); it != hiddenCorpses.end();) {
+        if (it->second <= corpseNow) it = hiddenCorpses.erase(it);
+        else ++it;
+    }
+    const ImGuiIO& corpseInput = ImGui::GetIO();
+    const auto button = ImGuiMouseButton_Left;
+    const bool click = ImGui::IsMouseReleased(button);
+    const bool mapClick = click && !corpseInput.WantCaptureMouse && corpseInput.MousePos.x >= left &&
+        corpseInput.MouseDragMaxDistanceSqr[button] <= 16.f;
+    const radar_corpse::Marker* hitCorpse = nullptr;
+    float hitDistance = 11.f * 11.f;
+    if (cfg.corpses && f.corpses) for (const auto& corpse : *f.corpses) {
+        if (corpse.expiresAt <= corpseNow || hiddenCorpses.count(corpse.id) ||
+            corpse.pos.x > M || corpse.pos.z > M) continue;
+        const float x = sx(corpse.pos.x), y = sy(corpse.pos.z);
+        if (x < left || x >= w || y < 0 || y >= h) continue;
+        const float dx = x - corpseInput.MousePos.x, dy = y - corpseInput.MousePos.y;
+        if (!corpseInput.WantCaptureMouse && dx * dx + dy * dy < hitDistance) {
+            hitCorpse = &corpse;
+            hitDistance = dx * dx + dy * dy;
+        }
+        constexpr ImU32 bone = IM_COL32(250, 240, 214, 255);
+        dl->AddCircleFilled(ImVec2(x, y), 8.f, th::Edge);
+        dl->AddCircleFilled(ImVec2(x, y - 1.f), 5.3f, bone);
+        dl->AddRectFilled(ImVec2(x - 3.f, y + 1.f), ImVec2(x + 3.f, y + 5.f), bone, 1.f);
+        dl->AddCircleFilled(ImVec2(x - 2.f, y - 1.f), 1.3f, th::Edge);
+        dl->AddCircleFilled(ImVec2(x + 2.f, y - 1.f), 1.3f, th::Edge);
+        dl->AddLine(ImVec2(x, y + 2.f), ImVec2(x, y + 4.f), th::Edge);
+    }
+    if (click) {
+        const uint32_t clickedId = mapClick && hitCorpse ? hitCorpse->id : 0;
+        const auto doubleClickMs = uint64_t(corpseInput.MouseDoubleClickTime * 1000.f);
+        if (clickedId && clickedId == firstCorpseClick && corpseNow - firstCorpseClickAt <= doubleClickMs) {
+            hiddenCorpses[clickedId] = hitCorpse->expiresAt;
+            firstCorpseClick = 0;
+        } else {
+            firstCorpseClick = clickedId;
+            firstCorpseClickAt = corpseNow;
+        }
+    }
+    if (hitCorpse && !gDrag && (!click || firstCorpseClick))
+        ImGui::SetTooltip("Corpse - double-click to hide");
 
     float fx = f.fwdX, fz = f.fwdZ;
     const float fl = std::sqrt(fx * fx + fz * fz);
@@ -894,6 +991,10 @@ void drawRadar(const Frame& f, Config& cfg, const Counts& n) {
     } else {
         dl->AddCircleFilled(ImVec2(bx, by), 6.f, IM_COL32(255, 255, 255, 255), 0);
         dl->AddCircle(ImVec2(bx, by), 6.f, IM_COL32(8, 30, 28, 255), 0, 1.8f);
+    }
+    if (cfg.health && player_health::valid(f.meHealth) && bx >= left && bx < w && by >= 0 && by < h) {
+        const auto hp = player_health::label(f.meHealth);
+        haloText(dl, gBold, 13.f, ImVec2(bx + 17.f, by - 8.f), th::Text, hp.c_str());
     }
     if (cfg.names && !f.meName.empty() && false) {
         const ImVec2 at(bx + 20.f, by - 8.f);
@@ -1069,14 +1170,23 @@ bool toggleSwitch(const char* id, bool* v) {
     return clicked;
 }
 
-bool switchRow(const char* label, bool* v, const char* popup = nullptr) {
+bool switchRow(const char* label, bool* v, const char* popup = nullptr, bool* expanded = nullptr) {
     const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
     ImGui::AlignTextToFramePadding();
+    if (expanded) ImGui::PushTextWrapPos(right - 62.f);
     ImGui::TextUnformatted(label);
+    if (expanded) ImGui::PopTextWrapPos();
     if (popup) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Edit##crosshair")) ImGui::OpenPopup(popup);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", popup);
+    }
+    if (expanded) {
+        ImGui::SameLine(right - 56.f);
+        ImGui::PushID(label);
+        if (ImGui::SmallButton(*expanded ? "-" : "+")) *expanded = !*expanded;
+        ImGui::PopID();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Individual loot types");
     }
     ImGui::SameLine(right - 32.f);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.f);
@@ -1225,8 +1335,7 @@ static bool vkExtended(int vk) {
     }
 }
 
-void keyLabel(char* out, size_t n) {
-    const int k = trigger::cfg().key;
+void vkLabel(char* out, size_t n, int k) {
     if (k >= 1 && k <= 5) {
         static const char* const m[6] = {"", "Left mouse", "Right mouse", "Middle mouse", "Mouse 4", "Mouse 5"};
         std::snprintf(out, n, "%s", m[k]);
@@ -1252,6 +1361,213 @@ void keyLabel(char* out, size_t n) {
     std::snprintf(out, n, "code 0x%02X (%d)", k, k);
 }
 
+void keyLabel(char* out, size_t n, int slot = 0) { vkLabel(out, n, trigger::binding(slot).key); }
+
+void drawAimAssist(Config::Esp& esp,bool& changed) {
+    auto& config=esp.assist;
+    auto& runtime=aim_assist::runtime();
+    const auto& live=runtime.engine.live();
+    ImGui::PushID("aim-assist");
+    ImGui::SeparatorText("AIM ASSIST");
+    changed|=switchRow("Enable aim assist",&config.enabled);
+    char key[64],button[128];vkLabel(key,sizeof key,config.key);
+    std::snprintf(button,sizeof button,runtime.hotkey.binding?"Press Main-PC key (Esc cancels)##bind":"Hold key: %s##bind",config.key?key:"Press to bind");
+    if(chip(button,runtime.hotkey.binding,std::max(100.f,ImGui::GetContentRegionAvail().x-60.f))) {
+        if(runtime.hotkey.binding)esp.assistCancel=true;else esp.assistBind=true;
+    }
+    ImGui::SameLine();ImGui::BeginDisabled(!config.key && !runtime.hotkey.binding);
+    if(chip("Clear",false,52.f)){config.key=0;esp.assistCancel=true;changed=true;}
+    ImGui::EndDisabled();
+    changed|=switchRow("Dry run (no mouse output)",&config.dryRun);
+    changed|=switchRow("Show search circle",&config.showArea);
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Draw the active mode's radius around the crosshair.");
+    static bool scopedTab=false;
+    const float tabWidth=(ImGui::GetContentRegionAvail().x-ImGui::GetStyle().ItemSpacing.x)*.5f;
+    if(chip("Hipfire",!scopedTab,tabWidth))scopedTab=false;
+    ImGui::SameLine();
+    if(chip("Scoped",scopedTab,tabWidth))scopedTab=true;
+    auto& tuning=scopedTab?config.scoped:static_cast<aim_assist::Tuning&>(config);
+    const auto slider=[&](const char* id,double& value,float lo,float hi,const char* format){float number=float(value);ImGui::SetNextItemWidth(-1);if(ImGui::SliderFloat(id,&number,lo,hi,format)){value=number;changed=true;}};
+    slider("##smoothing",tuning.smoothMs,10,500,"smoothing %.0f ms");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Lower values react faster.");
+    slider("##strength",tuning.strength,0,1,"strength %.2f");
+    if(ImGui::IsItemHovered())ImGui::SetTooltip("Higher values apply more correction per update.");
+    changed|=switchRow("Movement prediction",&tuning.motionPrediction);
+    if(tuning.motionPrediction){
+        slider("##prediction-amount",tuning.predictionAmount,25,150,"prediction %.0f%%");
+        if(ImGui::IsItemHovered())ImGui::SetTooltip("Lead based on observed player movement.");
+    }
+    slider("##area",tuning.radiusPx,10,scopedTab?float(aim_assist::kScopedSearchRadiusPx):600.f,"search radius %.0f px");
+    ImGui::TextUnformatted("Aim point");
+    changed|=ImGui::RadioButton("Head",&tuning.point,0);
+    ImGui::SameLine();changed|=ImGui::RadioButton("Upper Chest",&tuning.point,2);
+    ImGui::SameLine();changed|=ImGui::RadioButton("Center Mass",&tuning.point,3);
+    // Status messages vary with live targets. Reserve their height so the setup
+    // buttons cannot jump under the pointer between mouse-down and mouse-up.
+    ImGui::BeginChild("assist-readiness",ImVec2(0,ImGui::GetTextLineHeightWithSpacing()*16+8),ImGuiChildFlags_None);
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(live.active?th::Accent:th::Text),"%s",runtime.hotkey.binding?"BINDING":live.status);
+    ImGui::PopTextWrapPos();
+    ImGui::Separator();
+    const auto remote=trigger::remoteSample();
+    if(!runtime.hotkey.binding && runtime.hotkey.ready && remote.transport==dma_keyboard::Transport::Lan &&
+       dma_keyboard::validKey(unsigned(config.key))) {
+        const auto counts=remote.edges[unsigned(config.key)];
+        ImGui::TextWrapped("LAN input: %s (%u down / %u up)",runtime.hotkey.active?"HELD":"RELEASED",
+                           counts.pressed,counts.released);
+    } else ImGui::TextWrapped("Input: %s",runtime.hotkey.binding?"BINDING":runtime.hotkey.ready?"READY":"NO MAIN-PC INPUT");
+    if(!config.enabled)ImGui::TextUnformatted("Target: feature disabled");
+    else if(runtime.calibration.running())ImGui::TextUnformatted("Target: following paused for setup");
+    else if(live.target)ImGui::TextWrapped("Target: %s %llu | %.1f m | %.1f px",live.identified?"ACQUIRED":"IDENTITY PENDING",
+        static_cast<unsigned long long>(live.target),live.range,live.errorPx);
+    else ImGui::TextWrapped("Target: %s",live.diagnostics.missingReason());
+    const bool cameraFresh=aim_assist::fresh(runtime.cameraAt,qpcUs(),35000);
+    const int view=aim_assist::activeView(config,runtime.camera);
+    const bool scoped=aim_assist::scopedView(config,runtime.camera,view);
+    if(cameraFresh)ImGui::TextWrapped("Current search radius: %.0f px",aim_assist::searchRadius(config,runtime.camera,view));
+    const bool lensMatches=view>=0;
+    const auto savedScopes=std::count_if(config.extraViews.begin(),config.extraViews.end(),aim_assist::usableView);
+    ImGui::TextWrapped("Active mode: %s",!cameraFresh?"CAMERA UNAVAILABLE":view<0 && !scoped?"WAITING FOR MATCH":scoped?"SCOPED":"HIPFIRE");
+    ImGui::TextWrapped("Calibration: %s",runtime.calibration.running()?runtime.calibration.status():
+        !cameraFresh?"WAITING FOR FRESH CAMERA":view==-2?"AMBIGUOUS CAMERA":!lensMatches?
+        "MEASURE CURRENT VIEW IN GUIDED SETUP":aim_assist::viewLabel(view).c_str());
+    ImGui::TextDisabled("Saved zoom profiles: %d",int(savedScopes));
+    if(cameraFresh && view>0){
+        const auto measured=aim_assist::calibrationFor(config,view);
+        ImGui::TextDisabled("Measured: %d counts / %.0f ms",measured.commandLimit,measured.responseMs);
+    }
+    const auto& device=trigger::motionFeedback();
+    ImGui::TextWrapped("Output: %s",!config.enabled?"DISABLED":runtime.calibration.running()?"SETUP - following paused":
+        !cameraFresh?"WAITING FOR CAMERA DATA":!lensMatches?"PAUSED - no matching calibration":config.dryRun?"DRY RUN - no tracking movements":
+        device.fault||device.paused?device.note:device.restoring?"CHECKING DEVICE - saved calibration":
+        !device.verified?"BLOCKED - device not verified this connection":
+        "ARMED - hold key to follow");
+    ImGui::TextDisabled("Ballistics: NO BALLISTIC DATA");
+    ImGui::TextDisabled("Proposal %+d / %+d",live.proposed.x,live.proposed.y);
+    if(live.trackingLeadMs>0)ImGui::TextDisabled("Movement prediction: %.0f ms ahead",live.trackingLeadMs);
+    else ImGui::TextDisabled("Movement prediction: %s",(scoped?config.scoped.motionPrediction:config.motionPrediction)?"waiting for stable motion":"off");
+    ImGui::PushTextWrapPos(0.f);ImGui::TextDisabled("%s",runtime.outputStatus);ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    for(int slot=0;slot<2;++slot)if(config.key && trigger::binding(slot).key==config.key)ImGui::TextWrapped("Also assigned to trigger %s. Its click conditions stay unchanged.",slot?"Secondary":"Primary");
+    if(config.key && config.key==esp.clutch.key)ImGui::TextWrapped("Also assigned to Clutch Mode.");
+    static bool setupOpen=false,advancedOpen=false,resumeLive=false;
+    if(chip(setupOpen?"Einrichtung schliessen":"Gefuehrt einrichten",setupOpen,ImGui::GetContentRegionAvail().x)) {
+        setupOpen=!setupOpen;if(!setupOpen && runtime.calibration.running())esp.assistSetupCancel=true;
+    }
+    if(setupOpen){
+        const int slot=aim_assist::measurementSlot(config,runtime.camera,scopedTab);
+        ImGui::TextWrapped("Die Einrichtung misst beide Mausachsen automatisch. Am Gaming-PC still stehen, ungefaehr geradeaus schauen und Maus/Tasten loslassen. Kein Klick wird durch die Einrichtung gesendet.");
+        ImGui::TextWrapped("%s",runtime.calibration.complete()?"Messung gespeichert":runtime.calibration.status());
+        if(cameraFresh && slot>=0){
+            const auto title=aim_assist::viewLabel(slot);
+            ImGui::TextWrapped("%s: %s",aim_assist::usableView(aim_assist::calibrationFor(config,slot))?
+                "Erneut messen":"Neu messen",title.c_str());
+        }
+        if(runtime.calibration.running()){
+            ImGui::ProgressBar(float(runtime.calibration.progress())/float(runtime.calibration.totalSteps()),ImVec2(-1,0));
+            if(chip("Abbrechen (Esc)",false,ImGui::GetContentRegionAvail().x))esp.assistSetupCancel=true;
+        } else {
+            if(scopedTab)ImGui::TextWrapped("Measure the zoom currently shown in game. Use toggle ADS to release the mouse button.");
+            else ImGui::TextWrapped("Measure with the weapon out of ADS.");
+            if(slot<0 && cameraFresh)ImGui::TextWrapped("The current view cannot be measured from this tab.");
+            const bool canStart=slot>=0 && cameraFresh && runtime.hotkey.ready && !runtime.hotkey.binding && !clutch::runtime().binding && trigger::motionSetupAvailable();
+            ImGui::BeginDisabled(!canStart);
+            if(chip("Messung starten...",false,ImGui::GetContentRegionAvail().x)){
+                resumeLive=!config.dryRun;
+                ImGui::OpenPopup("Messung bestaetigen");
+            }
+            ImGui::EndDisabled();
+            if(!canStart)ImGui::TextWrapped("Start benoetigt laufende Erfassung, frische Kamera, Main-PC-Input und freien MAKCU-Abfragekanal. Keine Tasten binden oder halten.");
+        }
+        if(ImGui::BeginPopupModal("Messung bestaetigen",nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            ImGui::TextUnformatted("Am Gaming-PC still stehen und die Maus nicht bewegen.\nEscape oder Abbrechen beendet die Messung.");
+            if(slot>0)ImGui::TextUnformatted("Die Messung gleicht das Schwanken des Scopes mit Kontrollphasen ab.");
+            ImGui::Checkbox("Live-Ausgabe nach erfolgreicher Messung",&resumeLive);
+            if(ImGui::Button("Jetzt messen")){
+                config.enabled=true;config.dryRun=true;config.setupScoped=scopedTab;
+                changed=true;esp.assistSetupStart=true;esp.assistSetupResumeLive=resumeLive;ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();if(ImGui::Button("Zurueck"))ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+        if(config.enabled && config.dryRun && cameraFresh && lensMatches && !runtime.calibration.running()){
+            const bool held=runtime.hotkey.active || (remote.pid && dma_keyboard::validKey(unsigned(config.key)) &&
+                dma_keyboard::down(remote.bits,unsigned(config.key)));
+            ImGui::BeginDisabled(!runtime.hotkey.ready || runtime.hotkey.binding || held);
+            if(chip("Live-Ausgabe einschalten",false,ImGui::GetContentRegionAvail().x)){config.dryRun=false;changed=true;}
+            ImGui::EndDisabled();
+        }
+        const int resetSlot=scopedTab?view:0;
+        const auto measured=aim_assist::calibrationFor(config,resetSlot);
+        ImGui::TextDisabled("%s",aim_assist::usableView(measured) && (!scopedTab || (cameraFresh && view>0))?
+            "Calibration saved":"No saved calibration for this view");
+        ImGui::BeginDisabled(scopedTab && (!cameraFresh || view<=0));
+        if(chip("Kalibrierung zuruecksetzen",false,ImGui::GetContentRegionAvail().x)){
+            config.setupScoped=scopedTab;changed=true;esp.assistSetupReset=true;
+        }
+        ImGui::EndDisabled();
+    }
+    if(chip(advancedOpen?"Erweitert schliessen":"Erweiterte Einstellungen",advancedOpen,ImGui::GetContentRegionAvail().x))advancedOpen=!advancedOpen;
+    if(advancedOpen) {
+        slider("##range",tuning.maxRange,1,1000,"range %.0f m");
+        slider("##speed",tuning.maxSpeed,1,2000,"speed %.0f counts/s");
+        slider("##accel",tuning.maxAccel,1,20000,"acceleration %.0f counts/s2");
+        slider("##deadzone",tuning.deadzonePx,0,20,"deadzone %.2f px");
+        ImGui::TextDisabled("Camera lens %.5f / %.5f",runtime.camera.px,runtime.camera.py);
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("Unmatched or ambiguous views pause output. Scope projection must align with the visible game view.");
+        ImGui::TextDisabled("Only onscreen/freshness and existing friend checks are available; onscreen does not prove line of sight.");
+        ImGui::PopTextWrapPos();
+        ImGui::TextWrapped("Human players in snapshot: %u",live.diagnostics.players);
+        for(unsigned i=0;i<unsigned(aim_assist::Rejection::Count);++i)if(live.diagnostics.counts[i])
+            ImGui::TextWrapped("%s: %u",aim_assist::reasonText(aim_assist::Rejection(i)),live.diagnostics.counts[i]);
+        ImGui::TextWrapped("Device: %s",device.note);
+    }
+    ImGui::PopID();
+}
+
+void drawTriggerBindings(bool& ch, const char* scope) {
+    ImGui::PushID(scope);
+    for (int slot = 0; slot < 2; ++slot) {
+        ImGui::PushID(slot);
+        char label[160], key[64];
+        keyLabel(key, sizeof key, slot);
+        const bool capturing = trigger::captureSlot() == slot;
+        std::snprintf(label, sizeof label, capturing ? "%s: press a key (Esc cancels)##bind" : "%s: %s [bind]##bind",
+                      slot == 0 ? "Primary" : "Secondary", key);
+        if (chip(label, capturing, std::max(80.f, ImGui::GetContentRegionAvail().x - 60.f))) {
+            if (capturing) trigger::stopCapture();
+            else if (!trigger::justBound()) trigger::startCapture(slot);
+            ch = true;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!trigger::binding(slot).key);
+        if (chip("Clear", false, 52.f)) { trigger::clearBinding(slot); ch = true; }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("%s%s", trigger::keySourceLabel(slot), trigger::live().boundHeld[size_t(slot)] ? " - HELD" : "");
+        const auto bind=trigger::binding(slot);
+        if (trigger::remoteKeysOverLan() && dma_keyboard::validKey(unsigned(bind.key)) &&
+            (bind.source==trigger::InputSource::MainPc || (bind.source==trigger::InputSource::Legacy && trigger::cfg().keyRemote))) {
+            const auto counts=trigger::remoteSample().edges[unsigned(bind.key)];
+            ImGui::TextDisabled("LAN edges: %u down / %u up", counts.pressed, counts.released);
+        }
+        ImGui::PopID();
+    }
+    ImGui::TextDisabled("Hold either bind. Esc cancels binding; Clear removes it.");
+    const auto& config = trigger::cfg();
+    const bool needsRemoteInput = trigger::capturing() ||
+        (config.key && (config.keySource == trigger::InputSource::MainPc ||
+            (config.keySource == trigger::InputSource::Legacy && config.keyRemote))) ||
+        (config.secondary.key && config.secondary.source == trigger::InputSource::MainPc);
+    if (needsRemoteInput) {
+        if (trigger::remoteKeysOverLan()) ImGui::TextDisabled("Main-PC input: LAN");
+        else if (trigger::remoteKeysReady()) ImGui::TextDisabled("Main-PC input: PCIe");
+        else ImGui::TextWrapped("Main-PC input unavailable. See [input] in HirschgangWare.log.");
+    }
+    ImGui::TextDisabled("%s", lan_keyboard::status());
+    ImGui::PopID();
+}
+
 void drawTriggerSection(bool& ch) {
     trigger::Config& tc = trigger::cfg();
     section("TRIGGERBOT");
@@ -1269,21 +1585,17 @@ void drawTriggerSection(bool& ch) {
         ch = true;
     }
 
-    char lbl[80], kl[64];
-    keyLabel(kl, sizeof kl);
-    std::snprintf(lbl, sizeof lbl, trigger::capturing() ? "Press the trigger key...##tk" : "Trigger key: %s  [bind]##tk", kl);
-    if (chip(lbl, trigger::capturing(), ImGui::GetContentRegionAvail().x)) {
-        if (trigger::capturing()) trigger::stopCapture();
-        else if (!trigger::justBound()) trigger::startCapture();
-        ch = true;
-    }
-    ImGui::TextDisabled("Hold mode always on - bind by pressing the key on the gaming PC or on this PC");
+    drawTriggerBindings(ch, "main-binds");
 
     int d = tc.delayMs;
     ImGui::PushItemWidth(-1);
     if (ImGui::SliderInt("##tdelay", &d, 0, 500, "trigger delay %d ms")) { tc.delayMs = d; trigger::touch(); }
+    int repeat = tc.refireMs;
+    if (ImGui::SliderInt("##trepeat", &repeat, 5, 400, "click interval %d ms")) { tc.refireMs = repeat; trigger::touch(); }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Repeats while the bound key is held and a target is under the crosshair.");
     int rp = tc.radiusPx;
-    if (ImGui::SliderInt("##tradius", &rp, 1, 60, "hit radius %d px")) { tc.radiusPx = rp; trigger::touch(); }
+    if (ImGui::SliderInt("##tradius", &rp, 0, 4, "edge tolerance %d px")) { tc.radiusPx = rp; trigger::touch(); }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Body regions determine the hit area. Extra tolerance is capped at 1 px and 10%% of the region radius.");
     ImGui::PopItemWidth();
 
     if (chip(tc.moduleOpen ? "Close triggerbot module##tm" : "Open triggerbot module##tm", tc.moduleOpen, ImGui::GetContentRegionAvail().x)) {
@@ -1370,14 +1682,7 @@ void drawTriggerWindow(bool& ch) {
         }
 
         section("TRIGGER");
-        char kl[64], lbl[128];
-        keyLabel(kl, sizeof kl);
-        std::snprintf(lbl, sizeof lbl, trigger::capturing() ? "Press the trigger key...##mk" : "Trigger key: %s - %s  [bind]##mk", trigger::keySourceLabel(), kl);
-        if (chip(lbl, trigger::capturing(), ImGui::GetContentRegionAvail().x)) {
-            if (trigger::capturing()) trigger::stopCapture();
-            else if (!trigger::justBound()) trigger::startCapture();
-            ch = true;
-        }
+        drawTriggerBindings(ch, "module-binds");
         if (tc.keySource == trigger::InputSource::Legacy) {
             bool fromRem = tc.keyRemote;
             if (switchRow("Use PCIe input for this binding", &fromRem)) { tc.keyRemote = fromRem; trigger::touch(); }
@@ -1388,9 +1693,6 @@ void drawTriggerWindow(bool& ch) {
                 if (switchRow("accept the key on this PC", &fromLoc)) { tc.keyFromLocal = fromLoc; trigger::touch(); }
             }
         }
-        if (trigger::capturing() || tc.keySource == trigger::InputSource::MainPc ||
-            (tc.keySource == trigger::InputSource::Legacy && tc.keyRemote))
-            ImGui::TextDisabled("PCIe input: %s", trigger::remoteKeysReady() ? "connected" : "disconnected");
         ImGui::Text("Received presses: %llu", static_cast<unsigned long long>(trigger::live().keyPresses));
         bool po = tc.playersOnly;
         if (switchRow("Target: players only", &po)) { tc.playersOnly = po; trigger::touch(); }
@@ -1402,7 +1704,8 @@ void drawTriggerWindow(bool& ch) {
         ImGui::PushItemWidth(-1);
         if (ImGui::SliderInt("##mdelay", &d, 0, 500, "trigger delay %d ms")) { tc.delayMs = d; trigger::touch(); }
         int rp = tc.radiusPx;
-        if (ImGui::SliderInt("##mradius", &rp, 1, 60, "hit radius %d px")) { tc.radiusPx = rp; trigger::touch(); }
+        if (ImGui::SliderInt("##mradius", &rp, 0, 4, "edge tolerance %d px")) { tc.radiusPx = rp; trigger::touch(); }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Body regions determine the hit area. Extra tolerance is capped at 1 px and 10%% of the region radius.");
         int md = tc.maxDistM;
         if (ImGui::SliderInt("##mdist", &md, 1, 500, "targeting distance %d m")) { tc.maxDistM = md; trigger::touch(); }
         int rf = tc.refireMs;
@@ -1412,6 +1715,7 @@ void drawTriggerWindow(bool& ch) {
         ImGui::PopItemWidth();
 
         section("HITBOXES");
+        if (switchRow("Show body regions", &tc.showRegions)) trigger::touch();
         for (int i = 0; i < 16; ++i) {
             const bool hbon = (tc.hitMask & (1u << i)) != 0;
             char hb[40];
@@ -1436,6 +1740,15 @@ void drawTriggerWindow(bool& ch) {
         ImGui::SameLine();
         ImGui::TextDisabled("clicks sent: %d", lv.clicks);
         ImGui::Text("target under crosshair: %s", !lv.projectionReady ? "camera unavailable" : (lv.target ? "yes" : "no"));
+        ImGui::TextWrapped("Head: %s", lv.head.reason);
+        if (std::isfinite(lv.head.offsetPx)) {
+            ImGui::TextDisabled("%.0f m | pose %.1f ms | head/neck %.3f m", lv.head.range, lv.head.ageMs, lv.head.gap);
+            ImGui::TextDisabled("Head radius %.2f px | center offset %.2f px", lv.head.radiusPx, lv.head.offsetPx);
+        }
+        ImGui::PushTextWrapPos(0.f);
+        ImGui::TextDisabled("Head outline uses the tested projection. Stroke thickness does not enlarge detection. Show body regions displays the full tested polygons.");
+        ImGui::PopTextWrapPos();
+        ImGui::TextDisabled("Fresh body regions: %u", lv.regionCount);
         if (lv.target) ImGui::TextDisabled("%s  %.0f m  %.0f px   held %d ms", trigger::boneName(lv.bone), lv.dist, lv.px, lv.heldMs);
         if (!lv.note.empty()) ImGui::TextDisabled("%s", lv.note.c_str());
         if (!lv.clickStatus.empty()) ImGui::TextWrapped("%s", lv.clickStatus.c_str());
@@ -1495,11 +1808,56 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
     section("ESP OVERLAY");
     {
         Config::Esp& e = cfg.esp;
+        ImGui::PushID("clutch");
+        ImGui::SeparatorText("CLUTCH MODE");
+        ch |= switchRow("Enable Clutch Mode", &e.clutch.enabled);
+        char clutchKey[64];
+        vkLabel(clutchKey, sizeof clutchKey, e.clutch.key);
+        const std::string bindText = e.clutchBinding ? "Press Main-PC key (Esc cancels)" :
+            std::string("Hotkey: ") + (e.clutch.key ? clutchKey : "Press to bind");
+        if (chip(bindText.c_str(), e.clutchBinding, std::max(100.f, ImGui::GetContentRegionAvail().x - 60.f))) {
+            if (e.clutchBinding) cfg.esp.clutchCancel = true;
+            else cfg.esp.clutchBind = true;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!e.clutch.key && !e.clutchBinding);
+        if (chip("Clear", false, 52.f)) { e.clutch.key=0; e.clutchCancel=true;ch=true; }
+        ImGui::EndDisabled();
+        int activation = e.clutch.activation == clutch::Activation::Hold ? 1 : 0;
+        ImGui::SetNextItemWidth(130.f);
+        if (ImGui::Combo("Activation", &activation, "Toggle\0Hold\0")) {
+            e.clutch.activation=activation ? clutch::Activation::Hold : clutch::Activation::Toggle;ch=true;
+        }
+        ch |= switchRow("Real Skeletons Only", &e.clutch.realBonesOnly);
+        const char* clutchStatus = e.clutchBinding ? "BINDING" : e.clutchActive ? "ACTIVE" : e.clutchReady ? "READY" : "NO INPUT";
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(e.clutchActive ? th::Accent : th::Text), "%s", clutchStatus);
+        ImGui::PushTextWrapPos(0.f);
+        if (e.clutchOverLan && !e.clutchBinding && e.clutch.key) {
+            ImGui::TextDisabled("Main PC LAN: %s (%u down / %u up)", e.clutchKeyHeld ? "HELD" : "RELEASED",
+                                e.clutchEdges.pressed, e.clutchEdges.released);
+        } else if (e.clutchReady && !e.clutchOverLan) {
+            ImGui::TextDisabled("Main PC PCIe");
+        }
+        if (e.clutchOverLan) ImGui::TextDisabled("LAN hotkeys must be listed in the sender configuration.");
+        ImGui::TextDisabled("Gaming-PC keyboard only. Esc cancels. End / F8 reserved.");
+        ImGui::PopTextWrapPos();
+        for (int slot=0;slot<2;++slot) if (e.clutch.key && trigger::binding(slot).key==e.clutch.key)
+            ImGui::TextWrapped("Warning: also bound to trigger %s. Both functions remain active.", slot ? "Secondary" : "Primary");
+        ImGui::PopID();
+        ImGui::SeparatorText("NORMAL OVERLAY");
+        float enemyRgb[]{GetRValue(e.enemyColor) / 255.f, GetGValue(e.enemyColor) / 255.f, GetBValue(e.enemyColor) / 255.f};
+        ImGui::SetNextItemWidth(136.f);
+        if (ImGui::ColorEdit3("Enemy Color", enemyRgb, ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_Uint8)) {
+            e.enemyColor = RGB(int(enemyRgb[0] * 255.f + .5f), int(enemyRgb[1] * 255.f + .5f), int(enemyRgb[2] * 255.f + .5f));
+            ch = true;
+        }
         ch |= switchRow("Skeleton", &e.skeleton);
         ch |= switchRow("Box", &e.box);
         ch |= switchRow("Names", &e.names);
         ch |= switchRow("Distance", &e.distance);
         ch |= switchRow("Held item", &e.held);
+        ch |= switchRow("Health (0-100)", &e.health);
+        if (e.health) ImGui::TextDisabled("%s", player_health::statusText(cfg.healthStatus));
         ch |= switchRow("Zombies", &cfg.infected);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("infected on the overlay, minimap and radar; off also stops reading them");
         ch |= switchRow("Valuable loot only", &e.valuables);
@@ -1544,6 +1902,25 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
                 e.crosshairColor = RGB(int(rgb[0] * 255.f + 0.5f), int(rgb[1] * 255.f + 0.5f), int(rgb[2] * 255.f + 0.5f));
                 ch = true;
             }
+            if (e.fullscreenDma) {
+                ImGui::SeparatorText("Fuser alignment");
+                ch |= switchRow("Show alignment guides", &e.showAlignmentGuides);
+                const auto adjust = [&](const char* label, int& stored, int low, int high) {
+                    float percent = float(stored) / 100.f;
+                    ImGui::SetNextItemWidth(122.f);
+                    if (ImGui::DragFloat(label, &percent, 0.05f, float(low) / 100.f, float(high) / 100.f,
+                                         "%.2f%%", ImGuiSliderFlags_AlwaysClamp)) {
+                        stored = int(std::lround(percent * 100.f));
+                        ch = true;
+                    }
+                };
+                using namespace overlay_viewport;
+                adjust("Horizontal offset", e.videoAlignment.x, -kMaxOffset, kMaxOffset);
+                adjust("Vertical offset", e.videoAlignment.y, -kMaxOffset, kMaxOffset);
+                adjust("Width", e.videoAlignment.width, kMinScale, kMaxScale);
+                adjust("Height", e.videoAlignment.height, kMinScale, kMaxScale);
+                if (ImGui::Button("Reset alignment")) { e.videoAlignment = {}; ch = true; }
+            }
             ImGui::EndPopup();
         }
 
@@ -1558,8 +1935,35 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
     }
 
     drawTriggerSection(ch);
+    drawAimAssist(cfg.esp,ch);
 
     section("LOOT");
+    ch |= switchRow("High Valuables >50k", &cfg.highValues);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Sellable value items with a published sale value above 50,000 rubles, plus Bitcoin. Exactly 50,000 is excluded. No weapons, armor or building items. Shares icons on Webmap. Special-item range: 1000 m, subject to client availability.");
+    static bool stashLootExpanded = false;
+    ch |= switchRow("Backpacks, vehicle keys & stashes", &cfg.stashLootEnabled, nullptr, &stashLootExpanded);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Also shares these markers when Webmap and Publish current map are enabled.");
+    if (stashLootExpanded) {
+        ImGui::Indent();
+        for (const auto cat : {loot::Bag, loot::VehicleKey, loot::Stash}) {
+            bool enabled = loot::shown(cfg.stashLootMask, cat);
+            const char* label = cat == loot::Bag ? "Backpacks & Duffel Bags" : loot::info(cat).name;
+            if (switchRow(label, &enabled)) {
+                cfg.stashLootMask ^= 1u << cat;
+                ch = true;
+            }
+        }
+        ImGui::Unindent();
+    }
+    constexpr unsigned coveredMask = 1u << loot::CoveredVehicle;
+    bool vehicleBundle = cfg.vehicles && loot::shown(cfg.lootMask, loot::CoveredVehicle);
+    if (switchRow("Vehicles + Covered", &vehicleBundle)) {
+        cfg.vehicles = vehicleBundle;
+        if (vehicleBundle) cfg.lootMask |= coveredMask;
+        else cfg.lootMask &= ~coveredMask;
+        ch = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Switches Vehicles and Covered Vehicles together. Both are shared when Webmap publishes the current map.");
     {
         const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
         ImGui::AlignTextToFramePadding();
@@ -1570,8 +1974,8 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.f);
         ch |= toggleSwitch("##loot", &cfg.loot);
     }
-    ImGui::BeginDisabled(!cfg.loot);
     {
+        ImGui::BeginDisabled(!cfg.loot);
         const unsigned valuables = maskOf({loot::Gun, loot::Ammo, loot::Attachment, loot::Explosive, loot::Bag, loot::Rare});
         const unsigned survival = maskOf({loot::Food, loot::Drink, loot::Medical, loot::Tool});
         const float cw = (ImGui::GetContentRegionAvail().x - 3 * 6.f) / 4.f;
@@ -1586,15 +1990,21 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
         if (chip("Survive", cfg.lootMask == survival, cw)) cfg.lootMask = survival, ch = true;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("food, drink, medical, tools");
         ImGui::PopStyleVar();
+        ImGui::EndDisabled();
         ImGui::Dummy(ImVec2(0, 2));
 
         static const int kOrder[] = {loot::Rare,    loot::Gun,      loot::Ammo, loot::Attachment, loot::Explosive,   loot::Melee, loot::Medical, loot::Food,
-                                     loot::Drink,   loot::Tool,     loot::Bag,  loot::Clothing,   loot::VehiclePart, loot::Base,  loot::Other};
+                                     loot::Drink,   loot::Tool,     loot::Bag,  loot::Clothing,   loot::VehiclePart, loot::Base,
+                                     loot::CoveredVehicle, loot::VehicleKey, loot::Stash, loot::Other};
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 2));
         for (const int c : kOrder) {
             const loot::Info& li = loot::info(c);
             const bool on = loot::shown(cfg.lootMask, c);
+            ImGui::BeginDisabled(!cfg.loot && c != loot::CoveredVehicle);
             const int r = catRow(li.id, c, col32(li.color), li.name, n.cat[c], on, true);
+            ImGui::EndDisabled();
+            if (loot::shown(loot::kStashLoot, c) && ImGui::IsItemHovered())
+                ImGui::SetTooltip("Ground-loot overlay filter. Use the controls above for map markers.");
             if (r == 1) cfg.lootMask ^= 1u << c, ch = true;
             else if (r == 2) {
                 const unsigned only = 1u << c;
@@ -1605,7 +2015,6 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
         ImGui::PopStyleVar();
         ImGui::TextDisabled("click toggles, right-click or ONLY shows just that");
     }
-    ImGui::EndDisabled();
 
     section("ITEM FILTER");
     ImGui::BeginDisabled(!cfg.loot);
@@ -1714,6 +2123,7 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
     catRow("##surv", kGlyphPerson, col32(th::Survivor), "Survivors", n.survivors, true, false, false);
     if (catRow("##inf", kGlyphPerson, col32(th::Infected), "Infected", n.infected, cfg.infected, false)) cfg.infected = !cfg.infected, ch = true;
     if (catRow("##veh", kGlyphCar, col32(th::Vehicle), "Vehicles", n.vehicles, cfg.vehicles, false)) cfg.vehicles = !cfg.vehicles, ch = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shows ordinary vehicles. Use Vehicles + Covered in Loot to toggle both vehicle types.");
     if (catRow("##ani", kGlyphPaw, col32(th::Animal), "Animals", n.animals, cfg.animals, false)) cfg.animals = !cfg.animals, ch = true;
     ImGui::PopStyleVar();
     onlineCombo(online);
@@ -1726,6 +2136,10 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
     ch |= ImGui::SliderFloat("##marker", &cfg.markerScale, 0.5f, 2.5f, "%.1fx");
     ch |= switchRow("Labels", &cfg.names);
     ch |= switchRow("Events", &cfg.events);
+    ch |= switchRow("Corpses", &cfg.corpses);
+    ch |= switchRow("Health (0-100)", &cfg.health);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Requires a current player-health.tsv feed.");
+    if (cfg.health) ImGui::TextDisabled("%s", player_health::statusText(cfg.healthStatus));
     ImGui::BeginDisabled(!cfg.names);
     ImGui::TextDisabled("Label loot within");
     ch |= ImGui::SliderInt("##lootlab", &cfg.lootLabelRange, 25, 2000, "%d m", ImGuiSliderFlags_Logarithmic);
@@ -1802,16 +2216,17 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
         constexpr Share shares[]{
             {"Publish current map", webmap::CurrentMap}, {"Own position", webmap::Own},
             {"Own heading", webmap::Heading}, {"Players (positions and friends)", webmap::Players},
-            {"Player names", webmap::PlayerNames}, {"Held items", webmap::PlayerHeld},
+            {"Player names", webmap::PlayerNames}, {"Held items", webmap::PlayerHeld}, {"Player health", webmap::PlayerHealth},
             {"Infected", webmap::Infected}, {"Animals", webmap::Animals},
-            {"Vehicles", webmap::Vehicles}, {"Loot (local filters apply)", webmap::Loot}, {"Events", webmap::Events},
+            {"Loot (local filters apply)", webmap::Loot}, {"Events", webmap::Events}, {"Corpses", webmap::Corpses},
         };
         ImGui::TextUnformatted("Server-side releases");
         for (const auto& share : shares) {
             ImGui::PushID(int(share.bit));
             ImGui::BeginDisabled((share.bit != webmap::CurrentMap && !cfg.webmap.shares(webmap::CurrentMap)) ||
                                  (share.bit == webmap::Heading && !cfg.webmap.shares(webmap::Own)) ||
-                                 ((share.bit == webmap::PlayerNames || share.bit == webmap::PlayerHeld) && !cfg.webmap.shares(webmap::Own) &&
+                                 ((share.bit == webmap::PlayerNames || share.bit == webmap::PlayerHeld ||
+                                   share.bit == webmap::PlayerHealth) && !cfg.webmap.shares(webmap::Own) &&
                                   !cfg.webmap.shares(webmap::Players)));
             bool on = cfg.webmap.shares(share.bit);
             if (switchRow(share.label, &on)) {
@@ -1822,6 +2237,9 @@ void drawSettingsBody(Config& cfg, const Counts& n, bool live, const std::vector
             ImGui::EndDisabled();
             ImGui::PopID();
         }
+        ImGui::TextWrapped("Backpacks, vehicle keys & stashes follow the switch in Loot.");
+        ImGui::TextWrapped("High Valuables follow the switch in Loot.");
+        ImGui::TextWrapped("Vehicles and Covered Vehicles follow their radar switches. Vehicles + Covered toggles both.");
         cfg.webmapChanged |= changed;
     }
 
