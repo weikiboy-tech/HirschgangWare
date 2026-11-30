@@ -3,6 +3,7 @@
 #include "dayz_camera.h"
 #include "clutch.h"
 #include "aim_calibration.h"
+#include "aim_controller.h"
 #include "aim_motion_protocol.h"
 #include <algorithm>
 #include <array>
@@ -287,54 +288,14 @@ public:
         return true;
     }
 };
-struct Move {int x=0,y=0;};
-class Controller {
-    double vx_=0,vy_=0,rx_=0,ry_=0;
-public:
-    void reset(){vx_=vy_=rx_=ry_=0;}
-    double speed()const{return std::hypot(vx_,vy_);}
-    Move step(double ex,double ey,double dt,const Config& c,double maxDt=.05,int commandLimit=127){
-        maxDt=std::isfinite(maxDt)?std::clamp(maxDt,.05,.1):.05;commandLimit=std::clamp(commandLimit,1,127);
-        if(!std::isfinite(ex)||!std::isfinite(ey)||!std::isfinite(dt)||dt<=0||dt>maxDt){reset();return {};}
-        if(c.strength<=0){reset();return {};}
-        const double distance=std::hypot(ex,ey);
-        if(distance==0){reset();return {};}
-        // Smoothing shapes the velocity transition. Tracking gain is independent.
-        const double transition=.018+.0002*c.smoothMs;
-        const double outputSpeed=commandLimit<127
-            ? commandLimit/std::max(dt,c.responseMs*.001)
-            : c.maxSpeed;
-        const double targetSpeed=std::min({distance*c.strength/.10,c.maxSpeed,
-            outputSpeed,std::sqrt(2*c.maxAccel*distance)});
-        const double tx=ex/distance*targetSpeed,ty=ey/distance*targetSpeed;
-        // Integrate the transition over the full interval instead of applying
-        // the final velocity retroactively to an entire device cycle.
-        const double alpha=-std::expm1(-dt/transition);
-        double dx=(tx-vx_)*alpha,dy=(ty-vy_)*alpha;
-        const double change=std::hypot(dx,dy),limit=c.maxAccel*dt;
-        const bool accelLimited=change>limit;
-        if(accelLimited){dx*=limit/change;dy*=limit/change;}
-        const double average=accelLimited?.5:std::clamp(1./alpha-transition/dt,0.,1.);
-        double mx=(vx_+dx*average)*dt,my=(vy_+dy*average)*dt;
-        vx_+=dx;vy_+=dy;
-        // Do not release an old fractional residual in a newly reversed direction.
-        if(rx_*ex<0)rx_=0;if(ry_*ey<0)ry_=0;
-        // Manual motion can overtake the current aim point. Never submit an
-        // old opposite-direction displacement while the bounded state brakes.
-        if(mx*ex<=0){mx=0;rx_=0;}if(my*ey<=0){my=0;ry_=0;}
-        if(std::abs(mx)>std::abs(ex) && mx*ex>0)mx=ex;
-        if(std::abs(my)>std::abs(ey) && my*ey>0)my=ey;
-        rx_+=mx;ry_+=my;
-        const double ix=std::trunc(rx_),iy=std::trunc(ry_);
-        Move out{int(std::clamp(ix,-double(commandLimit),double(commandLimit))),int(std::clamp(iy,-double(commandLimit),double(commandLimit)))};
-        // Keep only sub-count fractions, never unsent whole-command backlog.
-        if(std::abs(ix)>commandLimit)rx_=out.x+(rx_-ix);
-        if(std::abs(iy)>commandLimit)ry_=out.y+(ry_-iy);
-        if(out.x*ex>0 && std::abs(out.x)>std::abs(ex)){out.x=0;rx_=0;}
-        if(out.y*ey>0 && std::abs(out.y)>std::abs(ey)){out.y=0;ry_=0;}
-        rx_-=out.x;ry_-=out.y;return out;
-    }
-};
+inline ControllerLimits controllerLimits(double dt, double maxDt, int commandLimit, double responseMs) {
+    ControllerLimits limits;
+    limits.maxStepSeconds = std::isfinite(maxDt) ? std::clamp(maxDt, .05, .1) : .05;
+    limits.countsPerStep = std::clamp(commandLimit, 1, 127);
+    if (limits.countsPerStep < 127 && std::isfinite(dt) && dt > 0)
+        limits.countsPerSecond = limits.countsPerStep / std::max(dt, responseMs * .001);
+    return limits;
+}
 struct Candidate {
     uint64_t id=0,poseAt=0,rootAt=0;
     Vec3 point{},root{};
@@ -471,28 +432,50 @@ public:
 };
 class CorrectionFilter {
     double yaw_=0,pitch_=0;
-    uint64_t at_=0;
+    uint64_t at_=0,opposedYaw_=0,opposedPitch_=0;
 public:
-    void reset(){yaw_=pitch_=0;at_=0;}
-    std::pair<double,double> update(double yaw,double pitch,double errorPx,uint64_t now,bool scoped){
+    struct Result { double yaw,pitch; bool yawReversed,pitchReversed; };
+    void reset(){*this={};}
+    static double acquisition(double errorPx,bool scoped){
         const double directFromPx=scoped?160.:24.;
         const double quietBelowPx=scoped?18.:6.;
-        if(!at_||now<at_||now-at_>=100000){
-            yaw_=yaw;pitch_=pitch;at_=now;return {yaw,pitch};
-        }
         const double t=std::clamp((errorPx-quietBelowPx)/(directFromPx-quietBelowPx),0.,1.);
-        const double blend=t*t*(3.-2.*t);
+        return t*t*(3.-2.*t);
+    }
+    Result update(double yaw,double pitch,double errorPx,uint64_t now,bool scoped,uint64_t poseAt=0){
+        if(!at_||now<at_||now-at_>=100000){
+            reset();yaw_=yaw;pitch_=pitch;at_=now;return {yaw,pitch,false,false};
+        }
+        const double blend=acquisition(errorPx,scoped);
         const double quietTimeUs=scoped?180000.:90000.;
         const double timeConstantUs=quietTimeUs+(36000.-quietTimeUs)*blend;
         const double alpha=-std::expm1(-double(now-at_)/timeConstantUs);
         at_=now;
+        const double length=std::hypot(yaw,pitch);
+        const double quietBelowPx=scoped?18.:6.;
+        const auto discardOpposed=[&](double current,double& filtered,uint64_t& firstOpposed){
+            if(!poseAt || !length || current*filtered>=0 || std::abs(current)*errorPx/length<=quietBelowPx){
+                firstOpposed=0;
+                return false;
+            }
+            if(!firstOpposed || poseAt<firstOpposed || poseAt-firstOpposed>75000){
+                firstOpposed=poseAt;
+                return false;
+            }
+            if(poseAt==firstOpposed)return false; // A render with the same pose is not confirmation.
+            filtered=0;
+            firstOpposed=0;
+            return true;
+        };
+        const bool yawReversed=discardOpposed(yaw,yaw_,opposedYaw_);
+        const bool pitchReversed=discardOpposed(pitch,pitch_,opposedPitch_);
         yaw_+=(yaw-yaw_)*alpha;pitch_+=(pitch-pitch_)*alpha;
         const auto agree=[blend](double current,double filtered){
             const double effective=filtered+(current-filtered)*blend;
             if(effective*current<=0.)return 0.;
             return std::copysign(std::min(std::abs(effective),std::abs(current)),current);
         };
-        return {agree(yaw,yaw_),agree(pitch,pitch_)};
+        return {agree(yaw,yaw_),agree(pitch,pitch_),yawReversed,pitchReversed};
     }
 };
 class Engine {
@@ -611,7 +594,9 @@ public:
         const double rawErrorPx=scoped?selectedPosition.pixels:pixels;
         live_.correctionPx=pixels;
         if(f.directOnly && (scoped || live_.trackingLeadMs<=0.)){
-            std::tie(yaw,pitch)=correctionFilter_.update(yaw,pitch,rawErrorPx,f.now,scoped);
+            const auto filtered=correctionFilter_.update(yaw,pitch,rawErrorPx,f.now,scoped,selected->poseAt);
+            yaw=filtered.yaw;pitch=filtered.pitch;
+            controller_.discardReversedVelocity(filtered.yawReversed,filtered.pitchReversed);
             live_.correctionPx=std::hypot(yaw*f.width*.5/f.camera.px,pitch*f.height*.5/f.camera.py);
         }else correctionFilter_.reset();
         const double deadzone=scoped?(inDeadzone_?leave:enter):config.deadzonePx*(inDeadzone_?1.35:1.);
@@ -633,8 +618,11 @@ public:
         }
         // A verified cycle can wait for a later camera sample. Do
         // not turn the additional wait into an oversized catch-up movement.
-        live_.proposed=controller_.step(yaw*config.countsX,pitch*config.countsY,
-            delayedCycle?std::min(dt,.1):dt,config,completedCycle?.1:.05,commandLimit);
+        const double stepSeconds=delayedCycle?std::min(dt,.1):dt;
+        const ControllerTuning tuning{config.smoothMs,config.strength,config.maxSpeed,config.maxAccel};
+        const auto limits=controllerLimits(stepSeconds,completedCycle?.1:.05,commandLimit,config.responseMs);
+        live_.proposed=controller_.step(yaw*config.countsX,pitch*config.countsY,stepSeconds,tuning,limits,
+            f.directOnly?CorrectionFilter::acquisition(rawErrorPx,scoped):0.);
         live_.active=true;live_.status=config.dryRun?"DRY RUN - movement not sent":predicted?"TRACKING - verified prediction":
             live_.trackingLeadMs>0?"TRACKING - latency compensation":"TRACKING - direct";
         return live_;

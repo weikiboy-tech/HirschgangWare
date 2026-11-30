@@ -418,9 +418,24 @@ still stop calibration. Regression tests exercise all three timing paths.
 
 ### Smoothing and motion lead
 
+The engine resolves the view calibration and converts its correction to counts.
+It derives the step and rate limits from the measured output interval.
+The controller takes those values and returns a movement proposal. Live
+dispatch and feedback remain in the existing device path.
+
+The replay test compares 360 synthetic samples each for Hipfire and the
+77-ms scope profile with the Movement-Testbuild baseline. It compares
+proposed counts and error rounded to 0.001 px and reports acquisition time,
+overshoot, and the largest step.
+
 Smoothing sets the velocity transition time. Strength sets the tracking gain.
 The controller integrates displacement over the transition and limits speed and
 acceleration, with braking near the aim point and hysteresis around the deadzone.
+Large screen errors shorten the transition to build speed sooner. The full
+smoothing returns near the aim point. When two distinct fresh poses confirm a
+reversal outside the small-error band, the controller discards velocity and
+fractional counts from the affected axis. It then builds the new correction
+under the same movement limits.
 The measured legacy output interval and command limit still apply. A repeated
 measurement on the 0.130867 / 0.073612 lens confirmed a 77 ms interval.
 At 16 counts per interval, this limits sustained correction to about

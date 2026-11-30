@@ -66,7 +66,7 @@ void testMotion(){
     assert(m.observe({0,0,0},2000000));assert(!m.observe({0,0,0},2300000));
 }
 void testController(){
-    Config c;c.strength=.5;c.smoothMs=100;c.maxSpeed=200;c.maxAccel=400;
+    const ControllerTuning c{100., .5, 200., 400.};
     double totals[3]{};int index=0;
     for(const int rate:{60,125,240}){
         Controller controller;double previous=0;
@@ -81,16 +81,38 @@ void testController(){
     Controller fractional;int sum=0;for(int i=0;i<1000;++i)sum+=fractional.step(10,0,.001,c).x;
     assert(sum>0);fractional.reset();assert(fractional.step(0,0,.01,c).x==0);
     assert(fractional.step(100,0,.2,c).x==0);assert(fractional.speed()==0);
+    const auto measuredLimits=controllerLimits(.08,.1,16,77.371);
+    assert(measuredLimits.maxStepSeconds==.1 && measuredLimits.countsPerStep==16);
+    assert(measuredLimits.countsPerSecond==200.);
+    assert(std::isinf(controllerLimits(.08,.1,127,77.371).countsPerSecond));
     for(const double smoothing:{10.,70.,300.}){
-        Config profile;
-        profile.smoothMs=smoothing;profile.responseMs=77.371;
+        const ControllerTuning profile{smoothing, .35, 700., 3500.};
         Controller paced;
-        const auto first=paced.step(105,0,.08,profile,.1,16);
+        const auto first=paced.step(105,0,.08,profile,measuredLimits);
         assert(first.x>0 && first.x<16);
-        for(int i=0;i<8;++i)paced.step(105,0,.08,profile,.1,16);
-        assert(paced.step(105,0,.08,profile,.1,16).x>=15);
-        assert(paced.step(-2,0,.08,profile,.1,16).x<=0);
+        for(int i=0;i<8;++i)paced.step(105,0,.08,profile,measuredLimits);
+        assert(paced.step(105,0,.08,profile,measuredLimits).x>=15);
+        assert(paced.step(-2,0,.08,profile,measuredLimits).x<=0);
     }
+    const ControllerTuning measured{359., .35, 700., 3500.};
+    const auto scopeLimits=controllerLimits(.077,.1,16,77.);
+    Controller oldApproach,newApproach;
+    int oldTravel=0,newTravel=0;
+    for(int cycle=0;cycle<3;++cycle){
+        const auto before=oldApproach.step(105,0,.077,measured,scopeLimits);
+        const auto after=newApproach.step(105,0,.077,measured,scopeLimits,1.);
+        assert(after.x>0 && after.x<=16);
+        oldTravel+=before.x;newTravel+=after.x;
+    }
+    assert(newTravel>oldTravel);
+    for(const bool scoped:{false,true}){
+        Controller plain,nearTarget;
+        const double quiet=CorrectionFilter::acquisition(scoped?10.:4.,scoped);
+        assert(quiet==0.);
+        for(int cycle=0;cycle<8;++cycle)
+            assert(plain.step(5,0,.077,measured,scopeLimits).x==nearTarget.step(5,0,.077,measured,scopeLimits,quiet).x);
+    }
+    std::printf("Paced approach at 77 ms: old %d counts, new %d counts in three cycles\n",oldTravel,newTravel);
 }
 struct Fixture {
     Config c;
@@ -105,6 +127,77 @@ struct Fixture {
     }
     Live tick(uint64_t us=10000){f.now+=us;f.cameraAt=f.now;f.physics.at=f.now;for(auto& p:targets)p.poseAt=p.rootAt=f.now;return engine.update(c,f);}
 };
+
+void testMovementReplay(){
+    constexpr uint64_t sampleIntervalUs = 8000;
+    constexpr uint64_t scopeIntervalUs = 77000;
+    for (const bool scoped : {false, true}) {
+        Fixture test;
+        test.c.outputVerified = true;
+        test.c.motionPrediction = false;
+        test.c.scoped.motionPrediction = false;
+        test.c.smoothMs = test.c.scoped.smoothMs = 359;
+        test.c.deadzonePx = test.c.scoped.deadzonePx = 1;
+        if (scoped) {
+            test.f.camera.px = .25f;
+            test.f.camera.py = .140625f;
+            saveView(test.c, 2, {1800, 1800, test.f.camera.px, test.f.camera.py, 77, kLegacyCommandLimit});
+        }
+        const int view = activeView(test.c, test.f.camera);
+        assert(view == (scoped ? 2 : 0));
+        test.c = forView(test.c, view);
+        test.f.commandLimit = scoped ? test.c.cameraCommandLimit : 127;
+        test.f.directOnly = true;
+
+        const double pixelsPerRadian = test.f.width * .5 / test.f.camera.px;
+        double cameraYaw = 0, overshootPx = 0;
+        uint64_t trace = 14695981039346656037ULL;
+        uint64_t deliveryAt = 0, settledAt = 0;
+        int pending = 0, maxStep = 0;
+        for (int sample = 0; sample < 360; ++sample) {
+            double targetPx = 95; // Fixed acquisition and braking.
+            if (sample >= 130 && sample < 165) targetPx += (sample - 130) * 1.5;
+            if (sample >= 165 && sample < 195) targetPx += 52.5; // Abrupt stop.
+            if (sample >= 195 && sample < 250) targetPx += 52.5 - (sample - 195) * 2.5;
+            if (sample >= 250) targetPx -= 85 - (sample - 250); // Reversal.
+            const double targetX = targetPx * 100 / pixelsPerRadian;
+            test.targets[0].point.x = float(targetX);
+            const auto nextAt = test.f.now + sampleIntervalUs;
+            test.f.outputCycleComplete = pending && nextAt >= deliveryAt;
+            if (test.f.outputCycleComplete) {
+                cameraYaw += pending / test.c.countsX;
+                pending = 0;
+            }
+            test.f.outputBusy = pending != 0;
+            test.f.camera.right = {float(std::cos(cameraYaw)), 0, float(-std::sin(cameraYaw))};
+            test.f.camera.fwd = {float(std::sin(cameraYaw)), 0, float(std::cos(cameraYaw))};
+            const auto state = test.tick(sampleIntervalUs);
+            assert(std::isfinite(state.errorPx));
+            assert(state.proposed.y == 0);
+            maxStep = std::max(maxStep, std::abs(state.proposed.x));
+            trace = (trace ^ static_cast<uint32_t>(state.proposed.x)) * 1099511628211ULL;
+            trace = (trace ^ static_cast<uint32_t>(std::llround(state.errorPx * 1000))) * 1099511628211ULL;
+            if (sample < 130) {
+                if (!settledAt && state.errorPx <= 3) settledAt = uint64_t(sample + 1) * sampleIntervalUs;
+                overshootPx = std::max(overshootPx, (cameraYaw - std::atan2(targetX, 100.)) * pixelsPerRadian);
+            }
+            if (scoped && state.proposed.x) {
+                assert(!pending && std::abs(state.proposed.x) <= test.f.commandLimit);
+                pending = state.proposed.x;
+                deliveryAt = nextAt + scopeIntervalUs;
+            } else if (!scoped) {
+                cameraYaw += state.proposed.x / test.c.countsX;
+            }
+        }
+        std::printf("Movement replay %s: trace=%llu, first within 3 px=%llu ms, overshoot=%.3f px, max step=%d counts\n",
+            scoped ? "scope" : "hipfire", static_cast<unsigned long long>(trace),
+            static_cast<unsigned long long>(settledAt / 1000), overshootPx, maxStep);
+        // Reference captured from the Movement-Testbuild controller before extraction.
+        assert(trace == (scoped ? 3814537869812689621ULL : 16053619033255483169ULL));
+        assert(settledAt && maxStep > 0);
+    }
+}
+
 void testEngine(){
     Fixture x;int moves=0;
     for(int i=0;i<40;++i)moves+=x.tick().proposed.x;
@@ -315,24 +408,37 @@ void testScopeStability(){
 
     CorrectionFilter correction;
     const auto distant=correction.update(.020,.010,150.,1000000,true);
-    assert(distant.first==.020 && distant.second==.010);
+    assert(distant.yaw==.020 && distant.pitch==.010);
     const auto returned=correction.update(-.001,.001,10.,1008000,true);
-    assert(returned.first==0. && returned.second==.001);
+    assert(returned.yaw==0. && returned.pitch==.001);
     correction.reset();
     for(int i=0;i<35;++i)correction.update(.007,0.,52.,1000000+uint64_t(i)*8000,true);
     const auto oneFrameSpike=correction.update(-.007,0.,52.,1280000,true);
-    assert(oneFrameSpike.first==0.);
+    assert(oneFrameSpike.yaw==0.);
     const auto visibleJump=correction.update(.027,0.,200.,1288000,true);
-    assert(visibleJump.first==.027);
+    assert(visibleJump.yaw==.027);
+    for(const bool scoped:{false,true}){
+        correction.reset();
+        const double error=scoped?52.:12.;
+        correction.update(.007,.002,error,1000000,scoped,990000);
+        const auto first=correction.update(-.007,.002,error,1008000,scoped,1005000);
+        assert(first.yaw==0. && !first.yawReversed);
+        const auto redrawn=correction.update(-.007,.002,error,1016000,scoped,1005000);
+        assert(redrawn.yaw==0. && !redrawn.yawReversed);
+        const auto confirmed=correction.update(-.007,.002,error,1024000,scoped,1021000);
+        assert(confirmed.yaw<0. && confirmed.yaw>-.007 && confirmed.yawReversed);
+        assert(confirmed.pitch>=0. && !confirmed.pitchReversed);
+    }
     correction.reset();
     double rawTravel=0,filteredTravel=0;
     // Scope sway can create short angular errors even at a fixed world point.
     for(int i=0;i<500;++i){
         const double sway=.0014*std::sin(i*.008*6.283185307179586/.7);
-        const auto response=correction.update(sway,0.,std::abs(sway)*7335.,1000000+uint64_t(i)*8000,true);
+        const auto stamp=1000000+uint64_t(i)*8000;
+        const auto response=correction.update(sway,0.,std::abs(sway)*7335.,stamp,true,stamp);
         rawTravel+=std::abs(sway);
-        filteredTravel+=std::abs(response.first);
-        assert(response.first*sway>=0. && std::abs(response.first)<=std::abs(sway));
+        filteredTravel+=std::abs(response.yaw);
+        assert(response.yaw*sway>=0. && std::abs(response.yaw)<=std::abs(sway));
     }
     assert(filteredTravel<rawTravel*.6);
     std::printf("Scope sway replay: correction magnitude %.0f%% of raw error\n",100.*filteredTravel/rawTravel);
@@ -788,7 +894,9 @@ void testCalibration(){
     ack.start(camera,1000000,1,10,0,1000,1000,18);
     auto response=camera;response.fwd={float(std::sin(.01)),0,float(std::cos(.01))};
     assert(!ack.update(response,1010000,1010000,1));assert(ack.pending());
+    assert(!ack.update(response,1010000,1019000,1) && ack.pending());
     assert(ack.update(response,1020000,1020000,1) && !ack.pending() && !ack.failed());
+    assert(!ack.update(response,1020000,1020000,1)); // One sample completes the cycle once.
     ack.start(camera,2000000,1,10,0,1000,1000,18);
     assert(!ack.update(camera,2260000,2260000,1) && ack.failed());
     ack.start(camera,3000000,1,10,0,1000,1000,18);
@@ -814,5 +922,5 @@ void testCalibration(){
     assert(!ack.update(camera,8147000,8147000,1));
     assert(ack.update(camera,8148000,8148000,1));
 }
-int main(){testPhysics();testMotion();testController();testEngine();testClosedLoop();testScopeStability();testKeysAndIni();testViewProfiles();testSnapshotAdapter();testMotionProtocol();testCalibration();
+int main(){testPhysics();testMotion();testController();testMovementReplay();testEngine();testClosedLoop();testScopeStability();testKeysAndIni();testViewProfiles();testSnapshotAdapter();testMotionProtocol();testCalibration();
     puts("PASS aim assist: snapshot adapter, identity/friend filters, projection, bounded following, signed calibration/abort, protocol, INI; no hardware output");}
