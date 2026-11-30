@@ -251,7 +251,12 @@ try:
         {"x": 700, "z": 1020, "kind": "loot-cluster", "label": "Loot-H\u00e4ufung"},
     ]
     assert snap["layers"]["players"][0]["held"] == "GZ_TestRifle"
+    assert snap["layers"]["highValues"] == [{"x": 520, "z": 940, "bitcoin": True}, {"x": 630, "z": 940}]
+    assert all(dot["z"] != 940 for dot in snap["layers"]["loot"])
+    assert snap["layers"]["vehicles"] == [{"x": 490, "z": 1080}, {"x": 710, "z": 1080, "covered": True}]
+    assert all(dot["z"] != 1080 for dot in snap["layers"]["loot"])
     assert snap["heldShared"] is True
+    assert snap["namesShared"] is True
     assert snap["me"]["held"] == "OwnRifle"
     assert "held" not in snap["layers"]["players"][1]
     snap, _ = released("swap", lambda p: any(d.get("held") == "GZ_SecondRifle" for d in p["layers"].get("players", [])))
@@ -265,11 +270,42 @@ try:
     assert b'"held"' not in packet and b"GZ_SecondRifle" not in packet and b'"events"' not in packet
     snap, packet = released("held", lambda p: p["layers"].get("players") and not p["layers"]["players"][0].get("name"))
     assert "name" not in snap["me"] and b"private-player" not in packet
+    assert snap["namesShared"] is False
     assert snap["layers"]["players"][0]["held"] == "GZ_SecondRifle"
     released("events", lambda p: p["layers"].get("events"))
     snap, _ = released("mapchange", lambda p: p["map"] == "different")
     assert snap["layers"]["events"] == []
     released("maphome", lambda p: p["map"] == "chernarusplus")
+
+    snap, packet = released("vehicles-only", lambda p: set(p["layers"]) == {"vehicles"})
+    assert snap["layers"]["vehicles"] == [{"x": 490, "z": 1080}, {"x": 710, "z": 1080, "covered": True}]
+    assert b"TestCar" not in packet and b"Motorbike_Red_Cover" not in packet
+    snap, _ = released("on", lambda p: set(p["layers"]) == {"loot"})
+    assert all(dot["z"] != 1080 for dot in snap["layers"]["loot"])
+    snap, packet = released("high-values-only", lambda p: set(p["layers"]) == {"highValues"})
+    assert snap["layers"]["highValues"] == [{"x": 520, "z": 940, "bitcoin": True}, {"x": 630, "z": 940}]
+    assert b"GZ_Bitcoin" not in packet and b"GZEFT_LEDX" not in packet
+    snap, packet = released("on", lambda p: set(p["layers"]) == {"loot"})
+    assert all(dot["z"] != 940 for dot in snap["layers"]["loot"])
+
+    snap, packet = released("stash-only", lambda p: set(p["layers"]) == {"stashLoot"})
+    assert snap["layers"]["stashLoot"] == [
+        {"x": 450, "z": 960, "kind": "backpack"},
+        {"x": 560, "z": 960, "kind": "vehicle-key"},
+        {"x": 670, "z": 960, "kind": "stash"},
+    ]
+    assert all(label not in packet for label in
+               (b"Hammer", b"private-item", b"HuntingBag_Autumn", b"ExpansionCarKey_Red", b"UndergroundStash"))
+    snap, _ = released("stash-keys", lambda p: "stashLoot" in p["layers"] and "loot" in p["layers"])
+    assert snap["layers"]["stashLoot"] == [{"x": 560, "z": 960, "kind": "vehicle-key"}]
+    assert all(dot["x"] != 780 for dot in snap["layers"]["loot"])
+    released("stash-only", lambda p: len(p["layers"].get("stashLoot", [])) == 3)
+    released("take-backpack", lambda p: len(p["layers"].get("stashLoot", [])) == 2)
+    snap, _ = released("mapchange", lambda p: p["map"] == "different")
+    assert snap["layers"]["stashLoot"] == []
+    released("maphome", lambda p: p["map"] == "chernarusplus")
+    _, packet = released("on", lambda p: set(p["layers"]) == {"loot"})
+    assert b"stashLoot" not in packet and b"UndergroundStash" not in packet
 
     server.stdin.write("off\n")
     server.stdin.flush()

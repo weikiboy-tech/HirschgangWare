@@ -9,6 +9,10 @@
 #include <vector>
 
 #include "crosshair.h"
+#include "overlay_viewport.h"
+#include "clutch.h"
+#include "aim_assist.h"
+#include "loot.h"
 #include "webmap.h"
 
 struct EspSettings {
@@ -20,6 +24,8 @@ struct EspSettings {
     long displayW = 0, displayH = 0;
 
     bool skeleton = true, box = false, names = true, info = true, fps = true;
+    clutch::Config clutch;
+    aim_assist::Config assist;
     int predictMs = 12;
     bool uncapped = true;
     int dzRange = 1000;
@@ -31,6 +37,7 @@ struct EspSettings {
     bool dzAnimals = false, dzVehicles = true;
     bool dzLootValuables = false;
     bool dzHeld = true;
+    bool dzEspHealth = false, dzRadarHealth = false;
 #ifndef HIRSCHGANGWARE_NO_DIAG
     std::string dzNameAnchor;
 #endif
@@ -48,9 +55,14 @@ struct EspSettings {
     bool dzInfected = true;
     bool dzRadarNames = true;
     bool dzRadarEvents = false;
+    bool dzRadarCorpses = true;
     int dzRadarLootLabel = 250;
     float dzRadarMarker = 1.0f;
-    unsigned dzLootCats = 0x7FFF;
+    unsigned dzLootCats = loot::kAll;
+    unsigned dzRadarStashLoot = loot::kStashLoot;
+    bool dzRadarStashLootEnabled = true;
+    bool dzHighValues = true;
+    unsigned radarStashLootMask() const { return dzRadarStashLootEnabled ? dzRadarStashLoot : 0; }
     bool dzRadarHeadings = true;
     int dzRadarHeadingLen = 150;
     int dzFilterMode = 0;
@@ -60,6 +72,9 @@ struct EspSettings {
     int crosshairSize = 5;
     crosshair::Style crosshairStyle = crosshair::Style::Plus;
     COLORREF crosshairColor = crosshair::kDefaultColor;
+    overlay_viewport::Alignment videoAlignment;
+    bool showAlignmentGuides = false; // Preview for the current session only.
+    COLORREF enemyColor = RGB(255, 78, 96);
 };
 
 struct DisplayInfo {

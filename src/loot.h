@@ -23,10 +23,15 @@ enum Cat : int {
     VehiclePart,
     Base,
     Rare,
+    Stash,
+    VehicleKey,
+    CoveredVehicle,
+    HighValue,
     Count
 };
 
 constexpr unsigned kAll = (1u << Count) - 1;
+constexpr unsigned kStashLoot = (1u << Bag) | (1u << Stash) | (1u << VehicleKey);
 
 struct Info {
     const char* name;
@@ -35,9 +40,21 @@ struct Info {
 };
 const Info& info(int cat);
 
-inline bool shown(unsigned mask, int cat) { return cat >= 0 && cat < Count && (mask >> cat & 1u) != 0; }
+constexpr bool shown(unsigned mask, int cat) { return cat >= 0 && cat < Count && (mask >> cat & 1u) != 0; }
+
+// Ground items can migrate between the loot and near/far object tables.
+constexpr bool mapSourceCategory(int cat, bool stashes, bool covered, bool highValues) {
+    return (stashes && shown(kStashLoot, cat)) ||
+           (covered && cat == CoveredVehicle) || (highValues && cat == HighValue);
+}
+
+inline float effectiveRange(int cat, float configured) {
+    return (shown(kStashLoot, cat) || cat == CoveredVehicle || cat == HighValue) && configured < 1000.f
+        ? 1000.f : configured;
+}
 
 bool valuable(int cat);
+bool bitcoin(const std::string& name);
 
 int classify(int engineCat, const std::string& name);
 
@@ -65,6 +82,12 @@ Filter filter();
 bool listed(const std::string& name);
 
 bool visible(unsigned mask, int cat, const std::string& name);
+inline bool mapVisible(bool groundLoot, unsigned mask, unsigned stashLoot, int cat, const std::string& name, bool highValues = false) {
+    if (cat == HighValue) return highValues;
+    if (cat == CoveredVehicle) return shown(mask, cat);
+    if (shown(kStashLoot, cat)) return shown(stashLoot, cat);
+    return groundLoot && visible(mask, cat, name);
+}
 
 std::string serializeList(const std::vector<FilterEntry>& list);
 std::vector<FilterEntry> parseList(const std::string& s);
