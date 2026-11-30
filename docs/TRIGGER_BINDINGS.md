@@ -12,6 +12,22 @@ while the other remains held does not deactivate the trigger or start a
 second click stream. The existing target, friend exclusion, dwell and click
 timing rules apply to the combined held state. Each slot displays HELD.
 
+The trigger delay counts consecutive measured overlap using the older of
+the camera and target-pose timestamps. Duplicate renders do not advance it.
+Leaving the hitbox, changing targets, losing the camera or releasing the
+bind resets overlap. A successful click consumes that sample. **Hitbox inset**
+sets the distance required inside a body region, capped at 1 px and 10% of
+its projected radius. The stored `radiusPx` setting now sets this inset
+for body regions and still sets the radius for legacy point candidates.
+
+Trigger and aim assist read the same measured camera and target snapshot.
+The overlay may extrapolate independently for display. While the trigger
+checks an interior hit, it holds new aim commands. After an aim movement,
+the first click requires a camera sample taken after movement settled.
+The **Live** section and trigger diagnostics show which condition is blocking
+the click. A nonzero delay still requires distinct samples, so a crossing
+entirely between samples cannot authorize a shot.
+
 Escape is reserved for cancellation, including while capture is waiting for
 other keys to be released. It leaves previous bindings intact; a previously
 empty slot stays empty. Existing Escape values loaded from configuration are
@@ -194,3 +210,19 @@ separate acceptance checks after that observation.
 
 [MAKCU setup guide](https://makcu.com/en/setup/)
 · [MAKCU firmware and stream protocol](https://makcu.com/api/versions)
+
+## Local lead preview
+
+The lead preview in the trigger panel is a manual DayZ test tool. Enter
+recorded flight times and vertical corrections at two measured distances
+using the same game weapon, ammunition and zero. Positive correction
+places the marker higher. Use a private practice session and compare
+manual shots with the marker at both distances and between them.
+
+Open **Lead preview**, enable **Preview only**, hold the trigger key near a
+player, and follow the turquoise marker. Preview pauses automatic aiming
+and clicks and expires on loss of tracking. It uses the current camera and
+fresh chest position and fades old horizontal velocity when a player stops.
+It does not extrapolate beyond the measurements. The setting is off on
+restart while the measurements are kept. No projectile constants are
+supplied by default.

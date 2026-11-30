@@ -1594,8 +1594,8 @@ void drawTriggerSection(bool& ch) {
     if (ImGui::SliderInt("##trepeat", &repeat, 5, 400, "click interval %d ms")) { tc.refireMs = repeat; trigger::touch(); }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Repeats while the bound key is held and a target is under the crosshair.");
     int rp = tc.radiusPx;
-    if (ImGui::SliderInt("##tradius", &rp, 0, 4, "edge tolerance %d px")) { tc.radiusPx = rp; trigger::touch(); }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Body regions determine the hit area. Extra tolerance is capped at 1 px and 10%% of the region radius.");
+    if (ImGui::SliderInt("##tradius", &rp, 0, 4, "hitbox inset %d px")) { tc.radiusPx = rp; trigger::touch(); }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Minimum distance inside a body region. Capped at 1 px and 10%% of the region radius.");
     ImGui::PopItemWidth();
 
     if (chip(tc.moduleOpen ? "Close triggerbot module##tm" : "Open triggerbot module##tm", tc.moduleOpen, ImGui::GetContentRegionAvail().x)) {
@@ -1704,8 +1704,8 @@ void drawTriggerWindow(bool& ch) {
         ImGui::PushItemWidth(-1);
         if (ImGui::SliderInt("##mdelay", &d, 0, 500, "trigger delay %d ms")) { tc.delayMs = d; trigger::touch(); }
         int rp = tc.radiusPx;
-        if (ImGui::SliderInt("##mradius", &rp, 0, 4, "edge tolerance %d px")) { tc.radiusPx = rp; trigger::touch(); }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Body regions determine the hit area. Extra tolerance is capped at 1 px and 10%% of the region radius.");
+        if (ImGui::SliderInt("##mradius", &rp, 0, 4, "hitbox inset %d px")) { tc.radiusPx = rp; trigger::touch(); }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Minimum distance inside a body region. Capped at 1 px and 10%% of the region radius.");
         int md = tc.maxDistM;
         if (ImGui::SliderInt("##mdist", &md, 1, 500, "targeting distance %d m")) { tc.maxDistM = md; trigger::touch(); }
         int rf = tc.refireMs;
@@ -1740,6 +1740,21 @@ void drawTriggerWindow(bool& ch) {
         ImGui::SameLine();
         ImGui::TextDisabled("clicks sent: %d", lv.clicks);
         ImGui::Text("target under crosshair: %s", !lv.projectionReady ? "camera unavailable" : (lv.target ? "yes" : "no"));
+        ImGui::TextDisabled("%s", lv.shotGate);
+        if (ImGui::CollapsingHeader("Lead preview")) {
+            switchRow("Preview only", &tc.leadPreview);
+            ImGui::TextWrapped("Hold the trigger key near a player to see the lead marker. Preview pauses automatic clicks and aim movement.");
+            ImGui::TextWrapped("Enter two measurements for the same DayZ weapon, ammo and zero. Use centimeters for the measured vertical correction.");
+            bool changed = false;
+            changed |= ImGui::InputInt("Near range (m)", &tc.leadProfile.nearSample.rangeM);
+            changed |= ImGui::InputInt("Near flight (ms)", &tc.leadProfile.nearSample.flightMs);
+            changed |= ImGui::InputInt("Near vertical (cm)", &tc.leadProfile.nearSample.liftCm);
+            changed |= ImGui::InputInt("Far range (m)", &tc.leadProfile.farSample.rangeM);
+            changed |= ImGui::InputInt("Far flight (ms)", &tc.leadProfile.farSample.flightMs);
+            changed |= ImGui::InputInt("Far vertical (cm)", &tc.leadProfile.farSample.liftCm);
+            if (changed) trigger::touch();
+            if (!tc.leadProfile.valid()) ImGui::TextDisabled("Waiting for two valid measurements.");
+        }
         ImGui::TextWrapped("Head: %s", lv.head.reason);
         if (std::isfinite(lv.head.offsetPx)) {
             ImGui::TextDisabled("%.0f m | pose %.1f ms | head/neck %.3f m", lv.head.range, lv.head.ageMs, lv.head.gap);

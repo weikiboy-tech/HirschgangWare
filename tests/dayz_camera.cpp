@@ -4,6 +4,7 @@
 #include "../src/dayz_camera.h"
 #include "../src/overlay_motion.h"
 #include "../src/trigger.h"
+#include "../src/trigger_dwell.h"
 #include "../src/trigger_geometry.h"
 
 #include <winsock2.h>
@@ -319,7 +320,98 @@ void testIndependentBindings() {
     cfg = {}; trigger::live() = {};
 }
 
+void testLeadPreview() {
+    const trigger_lead::Profile profile{{100, 120, 0}, {300, 480, 100}};
+    const Vec3 position{0, 1, 200};
+    const uint64_t now = 500000;
+    const auto right = trigger_lead::estimate(profile, 200, position, {4, 0, 0}, now, now);
+    const auto left = trigger_lead::estimate(profile, 200, position, {-4, 0, 0}, now, now);
+    const auto stopped = trigger_lead::estimate(profile, 200, position, {4, 0, 0}, now - 150000, now);
+    assert(right && left && stopped);
+    assert(right->flightMs == 300 && std::abs(right->point.x - 1.2f) < 0.0001f);
+    assert(std::abs(left->point.x + 1.2f) < 0.0001f);
+    assert(stopped->point.x == position.x && stopped->point.y == 1.5f);
+    Cam camera{{1,0,0}, {0,1,0}, {0,0,1}, {0,0,0}, 1.f, 0.5625f};
+    float hipX = 0, scopeX = 0, y = 0;
+    assert(toScreen(camera, right->point, 1280, 720, hipX, y) && hipX > 640);
+    camera.px *= 0.5f;
+    camera.py *= 0.5f;
+    assert(toScreen(camera, right->point, 1280, 720, scopeX, y) && scopeX > hipX);
+    assert(!trigger_lead::estimate({}, 200, position, {}, now, now));
+    assert(!trigger_lead::estimate(profile, 350, position, {}, now, now));
+    assert(!trigger_lead::estimate(profile, 200, position, {50, 0, 0}, now, now));
+    assert(!trigger_lead::estimate(profile, 200, position, {}, now + 1, now));
+}
+
+void testTriggerDwell() {
+    trigger::Dwell dwell;
+    assert(dwell.observe(true, 1, 100000) == 0);
+    assert(dwell.observe(true, 1, 112000) == 12000);
+    assert(dwell.observe(false, 0, 114000) == 0);
+    assert(dwell.observe(true, 1, 120000) == 0);
+    assert(dwell.observe(true, 1, 138000) == 18000);
+
+    assert(dwell.observe(false, 0, 158000) == 0);
+    assert(dwell.observe(true, 1, 170001) == 0);
+    assert(dwell.observe(true, 1, 182001) == 12000);
+    assert(dwell.observe(true, 2, 185000) == 0);
+    assert(dwell.observe(true, 2, 240001) == 0);
+    assert(dwell.observe(true, 2, 252001) == 12000);
+    dwell.reset();
+    assert(dwell.observe(true, 2, 254000) == 0);
+}
+
+void testTriggerDuringPeeks() {
+    trigger::Cand body;
+    body.id = 1;
+    body.kind = 1;
+    body.bone = 2;
+    body.dist = 70;
+    body.regionSize = 4;
+    body.region = {{{-2, -5}, {2, -5}, {2, 5}, {-2, 5}}};
+    body.maxTolerancePx = .2f;
+    const std::vector<trigger::Cand> regions{body};
+    trigger::Config config;
+    config.radiusPx = 1;
+    trigger::Dwell dwell;
+    const auto evaluate = [&](float x, uint64_t sample) {
+        const auto m = trigger::targetAt(config, regions, x, 0);
+        return dwell.observe(m.candidate != nullptr, m.candidate ? m.candidate->id : 0, sample);
+    };
+    assert(!trigger::targetAt(config, regions, -2.05f, 0).candidate); // Outside the entering edge.
+    assert(!trigger::targetAt(config, regions, -1.95f, 0).candidate); // Inside the configured inset.
+    assert(trigger::targetAt(config, regions, -1.6f, 0).candidate);
+    assert(evaluate(-1.6f, 100000) == 0);
+    for (int redraw = 0; redraw < 100; ++redraw) assert(evaluate(-1.6f, 100000) == 0);
+    assert(evaluate(.2f, 112000) == 12000); // Second measured interior sample meets the 12 ms dwell.
+    assert(evaluate(2.05f, 118000) == 0);
+    assert(evaluate(1.6f, 125000) == 0); // Turns back; no credit from the first peek.
+    assert(evaluate(-1.4f, 137000) == 12000);
+    assert(evaluate(-1.4f, 192000) == 0); // Gap between samples cannot confirm a hit.
+    config.radiusPx = 0;
+    assert(!trigger::targetAt(config, regions, 2, 0).candidate);
+    assert(trigger::targetAt(config, regions, 1.95f, 0).candidate);
+    body.isFriend = true;
+    assert(!trigger::targetAt(config, {body}, 0, 0).candidate);
+
+    trigger::AimClickGate motion;
+    assert(motion.ready(100000, 0));
+    motion.sent(112000);
+    assert(!motion.ready(113000, 111000)); // Prior idle reply is insufficient.
+    assert(!motion.ready(116000, 118000)); // Camera predates the settled movement.
+    assert(!motion.ready(118000, 118000));
+    assert(motion.ready(119000, 0));
+    motion.sent(120000, true);
+    assert(!motion.ready(120000, 0));
+    assert(motion.ready(121000, 0));
+    motion.reset();
+    assert(motion.ready(122000, 0));
+}
+
 int main() {
+    testLeadPreview();
+    testTriggerDwell();
+    testTriggerDuringPeeks();
     testVideoAlignment();
     const VisualProjection lastDraw{1,2,1000000,1.28f,.72f,0,0,1920,1080};
     auto current=lastDraw;
@@ -466,11 +558,11 @@ int main() {
     trigger::cfg() = cfg;
     trigger::cfg().autoConnect = false;
     assert(!trigger::connected() && !trigger::cfg().enabled);
-    trigger::update(targets, 639.5f, 359.5f, true);
+    trigger::update(targets, 639.5f, 359.5f, qpcUs());
     assert(trigger::live().projectionReady && trigger::live().target && trigger::live().bone == 0);
-    trigger::update(targets, 600.f, 359.5f, true);
+    trigger::update(targets, 600.f, 359.5f, qpcUs());
     assert(trigger::live().projectionReady && !trigger::live().target && trigger::live().bone == -1);
-    trigger::update(targets, 639.5f, 359.5f, false);
+    trigger::update(targets, 639.5f, 359.5f, 0);
     assert(!trigger::live().projectionReady && !trigger::live().target && !trigger::live().clicks);
 
     // Exercise production click dispatch against a local UDP receiver.
@@ -498,18 +590,30 @@ int main() {
     assert(trigger::connected());
 
     auto& live = trigger::live();
+    const auto updateClick = [](std::vector<trigger::Cand> candidates, float x = 639.5f) {
+        const uint64_t stamp = qpcUs();
+        for (auto& candidate : candidates) candidate.poseAt = stamp;
+        trigger::update(candidates, x, 359.5f, stamp);
+    };
     live.keyHeld = true;
-    trigger::update(targets, 639.5f, 359.5f, true); // Output disabled.
+    updateClick(targets); // Output disabled.
     output.enabled = true;
     live.keyHeld = false;
-    trigger::update(targets, 639.5f, 359.5f, true); // Target alone.
+    updateClick(targets); // Target alone.
     live.keyHeld = true;
-    trigger::update(targets, 600.f, 359.5f, true);  // Key alone.
+    updateClick(targets, 600.f); // Key alone.
     fd_set readSet;
     FD_ZERO(&readSet);
     FD_SET(receiver, &readSet);
     timeval immediate{};
     assert(select(0, &readSet, nullptr, nullptr, &immediate) == 0 && live.clicks == 0);
+
+    output.leadPreview = true;
+    updateClick(targets); // Both key and target, preview cannot click.
+    FD_ZERO(&readSet);
+    FD_SET(receiver, &readSet);
+    assert(live.target && select(0, &readSet, nullptr, nullptr, &immediate) == 0 && live.clicks == 0);
+    output.leadPreview = false;
 
     unsigned receivedPackets=0;
     const auto receive = [&](const std::string& expected) {
@@ -521,13 +625,13 @@ int main() {
         assert(size > 0);
         assert(std::string(packet, static_cast<size_t>(size)) == expected);
     };
-    trigger::update(targets, 639.5f, 359.5f, true);
+    updateClick(targets);
     receive(output.cmdDown);
     assert(live.clicks == 0);
     const ULONGLONG pressedAt = GetTickCount64();
     while (GetTickCount64() - pressedAt < ULONGLONG(output.clickMs)) Sleep(1);
     live.keyHeld = false;
-    trigger::update({}, 0, 0, false);
+    trigger::update({}, 0, 0, 0);
     receive(output.cmdUp);
     assert(live.clicks == 1);
     output.refireMs = 25;
@@ -537,7 +641,7 @@ int main() {
     int completed = live.clicks;
     // Exercise repeated downs/ups through the real output state machine.
     while (live.clicks < 4 && GetTickCount64() - repeatStart < 1000) {
-        trigger::update(targets, 639.5f, 359.5f, true);
+        updateClick(targets);
         if (live.clicks > completed) {
             receive(output.cmdDown);
             receive(output.cmdUp);
@@ -549,13 +653,13 @@ int main() {
     assert(GetTickCount64() - repeatStart >= 50);
     live.keyHeld = false;
     for (int i = 0; i < 40; ++i) {
-        trigger::update(targets, 639.5f, 359.5f, true);
+        updateClick(targets);
         Sleep(1);
     }
     assert(live.clicks == 4);
     live.keyHeld = true;
     for (int i = 0; i < 40; ++i) {
-        trigger::update({}, 639.5f, 359.5f, true);
+        updateClick({});
         Sleep(1);
     }
     assert(live.clicks == 4);
@@ -566,15 +670,28 @@ int main() {
     area.region[0]={637.5f,335}; area.region[1]={641.5f,335};
     area.region[2]={641.5f,385}; area.region[3]={637.5f,385};
     area.maxTolerancePx=.2f;
+    updateClick({area}, 641.55f); // A geometric outside edge must never emit a click.
+    FD_ZERO(&readSet); FD_SET(receiver, &readSet);
+    assert(!live.target && select(0, &readSet, nullptr, nullptr, &immediate) == 0);
+    output.delayMs = 12;
+    area.poseAt = qpcUs();
+    const auto duplicateStart = GetTickCount64();
+    do {
+        trigger::update({area}, 639.5f, 359.5f, qpcUs());
+        Sleep(1);
+    } while (GetTickCount64() - duplicateStart < 17);
+    FD_ZERO(&readSet); FD_SET(receiver, &readSet);
+    assert(live.heldMs == 0 && select(0, &readSet, nullptr, nullptr, &immediate) == 0);
     const auto areaStart=GetTickCount64();
     while(live.clicks<5 && GetTickCount64()-areaStart<1000) {
-        trigger::update({area},639.5f,359.5f,true);
+        updateClick({area});
         Sleep(1);
     }
     assert(live.regionCount==1 && live.clicks==5);
     receive(output.cmdDown); receive(output.cmdUp);
+    output.delayMs = 0;
     for(int i=0;i<40;++i) {
-        trigger::update({area},645.f,359.5f,true);
+        updateClick({area}, 645.f);
         Sleep(1);
     }
     assert(!live.target && live.clicks==5);
@@ -583,7 +700,7 @@ int main() {
     trigger::removeFriends(friendOnly);
     assert(friendOnly.empty());
     for (int i = 0; i < 40; ++i) {
-        trigger::update(friendOnly,639.5f,359.5f,true);
+        updateClick(friendOnly);
         Sleep(1);
     }
     assert(live.keyHeld && !live.target && live.clicks == 5);
@@ -593,12 +710,16 @@ int main() {
     std::vector<trigger::Cand> enemies{area};
     trigger::removeFriends(enemies);
     assert(enemies.size() == 1);
-    trigger::update(enemies,639.5f,359.5f,true);
+    updateClick(enemies);
     receive(output.cmdDown);
     // Marking the target as a friend removes it from the following frame.
     enemies[0].isFriend = true;
     trigger::removeFriends(enemies);
-    trigger::update(enemies,639.5f,359.5f,true);
+    const auto releaseStart = GetTickCount64();
+    while (live.clicks < 6 && GetTickCount64() - releaseStart < 1000) {
+        updateClick(enemies);
+        Sleep(1);
+    }
     receive(output.cmdUp);
     assert(!live.target && live.clicks == 6);
     const auto oldDown=output.cmdDown;
@@ -609,7 +730,8 @@ int main() {
     assert(!trigger::moveRelative(128,0,qpcUs()+100000,true));
     trigger::clickOnce();receive(oldDown);
     assert(!trigger::moveRelative(1,0,qpcUs()+100000,true)); // Pending click/up has priority.
-    trigger::update({},639.5f,359.5f,true);receive(output.cmdUp);
+    live.keyHeld = false;
+    updateClick({});receive(output.cmdUp);
     assert(live.clicks==7);
     assert(trigger::moveRelative(-1,0,qpcUs()+100000,true));receive("km.move_now(-1,0)");
     output.cmdDown.clear();

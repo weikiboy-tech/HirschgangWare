@@ -138,6 +138,9 @@ RECT gView{};
 RECT gOutputView{};
 std::vector<Box> gBoxes;
 std::vector<trigger::Cand> gDzTriggerRegions;
+struct LeadMarker { float x, y; uint64_t target; };
+std::optional<LeadMarker> gDzLeadMarker;
+uint64_t gDzLeadWorld = 0, gDzLeadTarget = 0;
 int gFps = 0;
 #ifndef HIRSCHGANGWARE_NO_DIAG
 std::atomic<double> gReadAvgMs{0}, gReadMaxMs{0};
@@ -2477,13 +2480,71 @@ dz::Cam predictCam(const dz::Cam& c) {
     return view;
 }
 
-void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
-    gBoxes.clear();
+void projectDzTrigger(const DzSnap& snap, const dz::Cam& camera, const Vec3& me, uint64_t nowUs) {
     gDzTriggerRegions.clear();
     trigger::live().head = {};
+    const auto& config = trigger::cfg();
+    if (!config.enabled && !config.moduleOpen && !config.showRegions) return;
+    const float range = float(config.maxDistM > 0 ? std::min(gSettings.dzRange, config.maxDistM) : gSettings.dzRange);
+    const trigger_geometry::Viewport viewport{float(gView.left), float(gView.top), float(gView.right), float(gView.bottom)};
+    const float width = viewport.right - viewport.left, height = viewport.bottom - viewport.top;
+    const float cx = crosshair::center(gView.left, gView.right), cy = crosshair::center(gView.top, gView.bottom);
+    for (const auto& entity : snap.ents) {
+        const uint64_t poseAt = std::min(entity.jointsUs, entity.rootUs);
+        if (!entity.hasBones || !dayz_camera::finite(entity.feet) || !dayz_camera::fresh(poseAt, nowUs, trigger_geometry::kPoseMaxAgeUs))
+            continue;
+        if (entity.kind == 2 && (config.playersOnly || !gSettings.dzInfected)) continue;
+        if (entity.kind > 2 && (entity.kind != 3 || config.playersOnly || !config.animals)) continue;
+        const float distance = trigger_geometry::length(entity.feet, me);
+        if (!std::isfinite(distance) || distance > range) continue;
+        trigger::Cand candidate;
+        candidate.dist = distance;
+        candidate.kind = entity.kind;
+        candidate.isFriend = friends::contains(entity.name);
+        candidate.id = entity.ptr;
+        candidate.poseAt = poseAt;
+        if (entity.kind == 3) {
+            for (int joint = 0; joint < DJ_Count; ++joint) {
+                if (!dayz_camera::finite(entity.joints[joint]) ||
+                    !dayz_camera::toScreen(camera, entity.joints[joint], width, height, candidate.x, candidate.y)) continue;
+                candidate.x += viewport.left;
+                candidate.y += viewport.top;
+                candidate.bone = joint;
+                gDzTriggerRegions.push_back(candidate);
+            }
+            continue;
+        }
+        std::array<Vec3, DJ_Count> joints;
+        std::copy_n(entity.joints, DJ_Count, joints.begin());
+        trigger_geometry::appendBody(camera, viewport, joints, poseAt, nowUs, candidate, gDzTriggerRegions, config.hitMask);
+        if (entity.kind != 1) continue;
+        const auto shape = trigger_geometry::headShape(joints);
+        float x = 0, y = 0;
+        if (!dayz_camera::finite(entity.joints[DJ_Head]) ||
+            !dayz_camera::toScreen(camera, entity.joints[DJ_Head], width, height, x, y)) continue;
+        const float offset = std::hypot(x + viewport.left - cx, y + viewport.top - cy);
+        auto& probe = trigger::live().head;
+        if (offset >= probe.offsetPx) continue;
+        const auto disc = trigger_geometry::projectDisc(camera, viewport, shape.center, shape.radius);
+        probe = {candidate.isFriend ? "friend excluded" : !(config.hitMask & trigger::H_Head) ? "head disabled" : shape.reason,
+                 distance, shape.gap, float(nowUs - poseAt) / 1000.f, std::min(disc.rx, disc.ry), offset, candidate.isFriend};
+    }
+    trigger::removeFriends(gDzTriggerRegions);
+}
+
+void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
+    gBoxes.clear();
     const float range = float(gSettings.dzRange);
     const float w = float(gView.right - gView.left), h = float(gView.bottom - gView.top);
     const uint64_t nowUs = qpcUs();
+    const auto& triggerConfig = trigger::cfg();
+    const auto& profile = triggerConfig.leadProfile;
+    const bool preview = triggerConfig.leadPreview && trigger::live().keyHeld &&
+        !clutch::runtime().active && profile.valid();
+    if (!preview || gDzLeadWorld != snap.world) gDzLeadTarget = 0;
+    gDzLeadWorld = snap.world;
+    gDzLeadMarker.reset();
+    float bestPreviewOffset = gDzLeadTarget ? std::hypot(w, h) : 0.18f * std::min(w, h);
     for (const DzSnap::E& ent : snap.ents) {
         if (ent.kind == 2 && !gSettings.dzInfected) continue;
         Vec3 feet = ent.feet;
@@ -2517,37 +2578,20 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
         b.health = ent.health;
         b.id = ent.ptr;
         if (ent.hasBones) {
-            const auto& triggerConfig = trigger::cfg();
-            if ((triggerConfig.enabled || triggerConfig.moduleOpen || triggerConfig.showRegions) &&
-                (triggerConfig.maxDistM <= 0 || dist <= float(triggerConfig.maxDistM))) {
-                std::array<Vec3, DJ_Count> worldJoints{};
-                for (int j = 0; j < DJ_Count; ++j)
-                    worldJoints[size_t(j)] = {ent.joints[j].x + lead.x, ent.joints[j].y + lead.y, ent.joints[j].z + lead.z};
-                if (ent.kind == 1 && dayz_camera::finite(worldJoints[0])) {
-                    float hx = 0, hy = 0;
-                    if (dayz_camera::toScreen(view, worldJoints[0], w, h, hx, hy)) {
-                        const float offset = std::hypot(hx + gView.left - crosshair::center(gView.left,gView.right),
-                                                        hy + gView.top - crosshair::center(gView.top,gView.bottom));
-                        auto& probe = trigger::live().head;
-                        if (offset < probe.offsetPx) {
-                            const auto shape = trigger_geometry::headShape(worldJoints);
-                            const uint64_t poseAt = std::min(ent.jointsUs, ent.rootUs);
-                            const Vec3 delta{worldJoints[0].x-view.pos.x,worldJoints[0].y-view.pos.y,worldJoints[0].z-view.pos.z};
-                            const float depth = dayz_camera::dot(delta,view.fwd);
-                            probe = {};
-                            probe.range = dist;probe.gap = shape.gap;probe.offsetPx = offset;probe.isFriend = !b.enemy;
-                            probe.ageMs = poseAt && nowUs >= poseAt ? float(nowUs-poseAt)/1000.f : -1.f;
-                            probe.radiusPx = depth>0 ? std::min(w*.5f*shape.radius/(depth*view.px),h*.5f*shape.radius/(depth*view.py)) : 0;
-                            probe.reason = !dayz_camera::fresh(poseAt,nowUs,trigger_geometry::kPoseMaxAgeUs) ? "pose too old/invalid" :
-                                !b.enemy ? "friend excluded" : !(triggerConfig.hitMask & trigger::H_Head) ? "head disabled" : shape.reason;
-                        }
+            if (preview && ent.kind == 1 && b.enemy && (!gDzLeadTarget || gDzLeadTarget == ent.ptr) &&
+                dayz_camera::fresh(std::min(ent.jointsUs, ent.rootUs), nowUs, trigger_geometry::kPoseMaxAgeUs)) {
+                const auto& spine = ent.joints[DJ_Spine];
+                const Vec3 chest{spine.x + lead.x, spine.y + lead.y, spine.z + lead.z};
+                float x = 0, y = 0;
+                if (dz::toScreen(view, chest, w, h, x, y) && x >= 0 && x < w && y >= 0 && y < h) {
+                    const float offset = std::hypot(x - w * 0.5f, y - h * 0.5f);
+                    const auto estimate = trigger_lead::estimate(profile, dist, chest, ent.vel, ent.posUs, nowUs);
+                    if (offset < bestPreviewOffset && estimate &&
+                        dz::toScreen(view, estimate->point, w, h, x, y) && x >= 0 && x < w && y >= 0 && y < h) {
+                        gDzLeadMarker = LeadMarker{x + gView.left, y + gView.top, ent.ptr};
+                        bestPreviewOffset = offset;
                     }
                 }
-                trigger::Cand identity;
-                identity.dist = dist; identity.kind = ent.kind; identity.isFriend = !b.enemy; identity.id = b.id;
-                trigger_geometry::appendBody(view,
-                    {float(gView.left), float(gView.top), float(gView.right), float(gView.bottom)},
-                    worldJoints, std::min(ent.jointsUs, ent.rootUs), nowUs, identity, gDzTriggerRegions);
             }
             for (int j = 0; j < DJ_Count; ++j) {
                 float jx, jy;
@@ -2588,6 +2632,7 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
         }
         gBoxes.push_back(b);
     }
+    gDzLeadTarget = gDzLeadMarker ? gDzLeadMarker->target : 0;
 
     gDzLootPts.clear();
     if (!clutch::runtime().active && gSettings.dzLoot && snap.loot) {
@@ -2966,7 +3011,8 @@ void updateAimAssist(const DzSnap& snap,const DzCamShare& camera) {
     frame.now=qpcUs();frame.session=snap.world;frame.cameraAt=camera.tUs;frame.camera=camera.c;
     frame.width=gView.right-gView.left;frame.height=gView.bottom-gView.top;
     frame.held=runtime.hotkey.active;frame.inputReady=runtime.hotkey.ready;
-    frame.capturing=runtime.hotkey.binding || trigger::capturing() || trigger::probing() || clutch::runtime().binding;
+    frame.capturing=runtime.hotkey.binding || trigger::capturing() || trigger::probing() ||
+        clutch::runtime().binding || trigger::cfg().leadPreview;
     frame.deviceReady=trigger::motionDeviceReady() && trigger::motionFeedback().verified && !trigger::motionFeedback().fault;
     frame.directOnly=true; // No live ballistic feed; legacy preference never blocks direct mode.
     // No verified muzzle/ballistic model exists in the current reader. Leave
@@ -3080,7 +3126,9 @@ void updateAimAssist(const DzSnap& snap,const DzCamShare& camera) {
             d.get(aim_assist::Rejection::Offscreen),d.get(aim_assist::Rejection::Range),d.get(aim_assist::Rejection::Area),
             int(config.countsX!=0 && config.countsY!=0),int(config.dryRun),int(feedback.verified),int(feedback.paused),int(feedback.fault));
     }
-    if(live.active && (live.proposed.x || live.proposed.y)) {
+    if (live.active && trigger::live().holdAim) {
+        runtime.outputStatus = "Trigger is checking a measured overlap";
+    } else if(live.active && (live.proposed.x || live.proposed.y)) {
         if(config.dryRun)runtime.outputStatus="DRY RUN - no device command";
         else {
             const bool sent=trigger::moveRelative(live.proposed.x,live.proposed.y,frame.now+5000,config.outputVerified);
@@ -3100,8 +3148,10 @@ void updateAimAssist(const DzSnap& snap,const DzCamShare& camera) {
 
 bool drawDayzFrame() {
     const auto& trig = trigger::cfg();
-    gDzTriggerBoneRange.store(trig.enabled || trig.moduleOpen || trig.showRegions ? (trig.maxDistM > 0 ? trig.maxDistM : gSettings.dzRange) : 0,
-                              std::memory_order_relaxed);
+    const int triggerRange = trig.enabled || trig.moduleOpen || trig.showRegions
+        ? (trig.maxDistM > 0 ? trig.maxDistM : gSettings.dzRange) : 0;
+    const int previewRange = trig.leadPreview && trig.leadProfile.valid() ? trig.leadProfile.farSample.rangeM : 0;
+    gDzTriggerBoneRange.store(std::max(triggerRange, previewRange), std::memory_order_relaxed);
     if (gDzGone.exchange(false)) {
         logLine("[*] Game or DMA connection lost. Start again from the launcher.");
         stopEsp();
@@ -3147,6 +3197,10 @@ bool drawDayzFrame() {
         gDzVisualProjection.canHold(currentVisual,nowUs);
     if (gotCam) {
         const dz::Cam view = dzViewCam(cs, nowUs);
+        projectDzTrigger(snap, cs.c, me, nowUs);
+        const float ccx = crosshair::center(gView.left, gView.right);
+        const float ccy = crosshair::center(gView.top, gView.bottom);
+        trigger::update(gDzTriggerRegions, ccx, ccy, cs.tUs);
         projectDz(snap, view, me);
         gDzVisualProjection = currentVisual;
 #ifndef HIRSCHGANGWARE_NO_DIAG
@@ -3160,32 +3214,14 @@ bool drawDayzFrame() {
 #endif
 
         {
-            const float ccx = crosshair::center(gView.left, gView.right);
-            const float ccy = crosshair::center(gView.top, gView.bottom);
-            for (const Box& b : gBoxes) {
-                if (b.kind != 3) continue; // Existing animal point mode has no humanoid body model.
-                for (int j = 0; j < DJ_Count; ++j) {
-                    if (!b.skel.ok[j]) continue;
-                    trigger::Cand c;
-                    c.x = float(b.skel.pt[j].x);
-                    c.y = float(b.skel.pt[j].y);
-                    c.dist = b.dist;
-                    c.bone = j;
-                    c.kind = b.kind;
-                    c.isFriend = !b.enemy;
-                    c.id = b.id;
-                    gDzTriggerRegions.push_back(c);
-                }
-            }
-            trigger::removeFriends(gDzTriggerRegions);
-            trigger::update(gDzTriggerRegions, ccx, ccy, true);
             static uint64_t lastHeadLog = 0;
             if ((trigger::live().keyHeld || trigger::cfg().showDebug) && nowUs-lastHeadLog>=1000000) {
                 lastHeadLog=nowUs;
                 const auto& probe=trigger::live().head;
-                logLine("[trigger-head] %s; range=%.1fm gap=%.4fm poseAge=%.1fms radius=%.3fpx offset=%.3fpx target=%d bone=%d dwell=%d/%dms limit=%dm",
+                logLine("[trigger-head] %s; range=%.1fm gap=%.4fm poseAge=%.1fms radius=%.3fpx offset=%.3fpx target=%d bone=%d dwell=%d/%dms limit=%dm gate=%s",
                         probe.reason,probe.range,probe.gap,probe.ageMs,probe.radiusPx,probe.offsetPx,
-                        int(trigger::live().target),trigger::live().bone,trigger::live().heldMs,trigger::cfg().delayMs,trigger::cfg().maxDistM);
+                        int(trigger::live().target),trigger::live().bone,trigger::live().heldMs,trigger::cfg().delayMs,trigger::cfg().maxDistM,
+                        trigger::live().shotGate);
             }
             static std::string lastRxSeen;
             if (trigger::cfg().showDebug && trigger::live().lastRx != lastRxSeen) {
@@ -3221,10 +3257,12 @@ bool drawDayzFrame() {
             gDzVisualProjection = {};
         }
         gDzTriggerRegions.clear();
+        gDzLeadMarker.reset();
+        gDzLeadTarget = 0;
 #ifndef HIRSCHGANGWARE_NO_DIAG
         gDzDbgBones.clear();
 #endif
-        trigger::update({}, 0.f, 0.f, false);
+        trigger::update({}, 0.f, 0.f, 0);
         trigger::live().head = {};
         trigger::live().head.reason = "camera unavailable";
         static std::string lastRxSeen2;
@@ -3233,13 +3271,9 @@ bool drawDayzFrame() {
             if (!lastRxSeen2.empty()) logLine("[trg] rx: %s", lastRxSeen2.c_str());
         }
     }
-    // Input/control use their own freshness gate, independently of whether the
-    // stricter display projection accepted this render frame. No new DMA read.
-    DzCamShare controlCamera;
-    {
-        std::lock_guard<std::mutex> lock(gDzCamMx);
-        controlCamera = gDzCamShare;
-    }
+    // Control uses the same measured camera as the click decision. Visual
+    // extrapolation is confined to the overlay.
+    const auto& controlCamera = cs;
     const uint64_t controlNow = qpcUs();
     const bool controlWorld = snap.world && controlCamera.world == snap.world;
     if(haveViewport && controlWorld && dayz_camera::validLens(controlCamera.c) &&
@@ -3688,6 +3722,10 @@ void drawScene(Canvas& cv) {
         drawCrosshair();
         return;
     }
+    if (gDzLeadMarker && trigger::cfg().leadPreview && trigger::live().keyHeld) {
+        cv.pen(RGB(60, 230, 205), 1);
+        cv.ellipseF(gDzLeadMarker->x, gDzLeadMarker->y, 4.f, 4.f);
+    }
     if(gDma && gSettings.assist.enabled && gSettings.assist.showArea){
         const float radius=float(gDzAssistDrawRadiusPx>0?gDzAssistDrawRadiusPx:gSettings.assist.radiusPx);
         cv.pen(RGB(65,170,155),1);
@@ -3815,6 +3853,8 @@ PanelInfo espInfo() {
 void destroyRadarScreen();
 
 void stopEsp() {
+    gDzLeadMarker.reset();
+    gDzLeadTarget = 0;
     aim_assist::runtime().outputCycle.reset();
     aim_assist::runtime().calibration.cancel();aim_assist::runtime().calibrationStart=false;trigger::endMotionSetup(false);
     aim_assist::runtime().hotkey.cancelBinding();

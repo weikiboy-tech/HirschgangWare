@@ -6,6 +6,7 @@
 // one on the *gaming* keyboard (works PC to PC). Device config lives in trigger.ini.
 #include "keyboard_bitmap.h"
 #include "aim_motion_protocol.h"
+#include "trigger_lead_preview.h"
 
 #include <cmath>
 #include <algorithm>
@@ -37,6 +38,7 @@ struct Cand {
     std::array<Point, 32> region{};
     unsigned regionSize = 0; // Zero retains point candidates for existing callers.
     float maxTolerancePx = 0;
+    uint64_t poseAt = 0;
 };
 
 // Prepare the target list once per frame. Rendered radar/overlay entities stay intact.
@@ -65,7 +67,7 @@ struct Config {
     int keyHid = 0;            // HID usage of the bound key (for the box side), 0 = unknown
     bool useBinary = true;     // MAKCU: use the binary input stream frames (DE AD ... 52)
     int delayMs = 50;    // dwell time before the shot
-    int radiusPx = 1;    // requested edge tolerance, capped by each projected body region
+    int radiusPx = 1;    // inset for body regions, radius for legacy point candidates
     unsigned hitMask = H_Head | H_Neck | H_Spine | H_Pelvis;
     int maxDistM = 150;
     int refireMs = 25;   // minimum interval between click starts
@@ -87,6 +89,8 @@ struct Config {
     bool moduleOpen = false;
     bool showDebug = false;
     bool showRegions = false;
+    bool leadPreview = false; // Session only. Suppresses automatic output during manual measurement.
+    trigger_lead::Profile leadProfile;
     Binding secondary;
 };
 
@@ -103,7 +107,7 @@ inline float segmentDistanceSq(Cand::Point p, Cand::Point a, Cand::Point b) {
     return dx * dx + dy * dy;
 }
 
-inline float regionDistanceSq(const Cand& candidate, float x, float y) {
+inline float signedRegionDistanceSq(const Cand& candidate, float x, float y) {
     if (!candidate.regionSize) {
         const float dx = candidate.x - x, dy = candidate.y - y;
         return dx * dx + dy * dy;
@@ -126,7 +130,7 @@ inline float regionDistanceSq(const Cand& candidate, float x, float y) {
         best = std::min(best, segmentDistanceSq(p, a, b));
     }
     if (!std::isfinite(area) || area == 0) return INFINITY;
-    return positive && negative ? best : 0.f;
+    return positive && negative ? best : -best;
 }
 
 // Geometry and configured filters are independent of the output device.
@@ -134,16 +138,17 @@ inline TargetMatch targetAt(const Config& cfg, const std::vector<Cand>& cands, f
     TargetMatch result{nullptr, INFINITY};
     if (!std::isfinite(cx) || !std::isfinite(cy)) return result;
     for (const Cand& c : cands) {
-        if (c.bone < 0 || c.bone >= 16 || !(cfg.hitMask & (1u << c.bone))) continue;
+        if (c.isFriend || c.bone < 0 || c.bone >= 16 || !(cfg.hitMask & (1u << c.bone))) continue;
         if (c.kind != 1 && (cfg.playersOnly || (c.kind != 2 && !(c.kind == 3 && cfg.animals)))) continue;
         if (cfg.maxDistM > 0 && c.dist > float(cfg.maxDistM)) continue;
         if (!std::isfinite(c.dist) || c.dist < 0) continue;
         const float requested = float(std::max(0, cfg.radiusPx));
         const float tolerance = c.regionSize ? std::min(requested, std::max(0.f, c.maxTolerancePx)) : requested;
-        const float d2 = regionDistanceSq(c, cx, cy);
-        if (std::isfinite(d2) && d2 <= tolerance * tolerance &&
-            (!result.candidate || d2 < result.distanceSq ||
-             (d2 == result.distanceSq && c.dist < result.candidate->dist))) result = {&c, d2};
+        const float signedD2 = signedRegionDistanceSq(c, cx, cy);
+        const float limit = tolerance * tolerance;
+        if (std::isfinite(signedD2) && (c.regionSize ? signedD2 < -limit : signedD2 <= limit) &&
+            (!result.candidate || signedD2 < result.distanceSq ||
+             (signedD2 == result.distanceSq && c.dist < result.candidate->dist))) result = {&c, signedD2};
     }
     return result;
 }
@@ -163,6 +168,8 @@ struct Live {
     uint64_t keyPresses = 0;
     int clicks = 0;
     int heldMs = 0;
+    bool holdAim = false;
+    const char* shotGate = "";
     std::string note;
     std::string lastRx;
     std::string clickStatus;
@@ -196,7 +203,7 @@ void disconnectDevice();
 void clickOnce();  // one test click through the box
 
 // cands = every visible hitbox of every target (overlay pixels), cx/cy = crosshair
-void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionReady);
+void update(const std::vector<Cand>& cands, float cx, float cy, uint64_t cameraAt);
 
 void setLog(void (*fn)(const char*));
 void setRemoteKeys(dma_keyboard::Sample (*fn)());

@@ -84,6 +84,8 @@
     <ClInclude Include="src\overlay_motion.h" />
     <ClInclude Include="src\high_value.h" />
     <ClInclude Include="src\trigger_geometry.h" />
+    <ClInclude Include="src\trigger_dwell.h" />
+    <ClInclude Include="src\trigger_lead_preview.h" />
     <ClInclude Include="src\crosshair.h" />
     <ClInclude Include="src\overlay_viewport.h" />
     <ClInclude Include="src\clutch.h" />

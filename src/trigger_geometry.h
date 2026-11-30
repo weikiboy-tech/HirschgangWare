@@ -97,14 +97,17 @@ inline void capsule(const dayz_camera::Cam& camera, const Viewport& viewport,
 
 inline void appendBody(const dayz_camera::Cam& camera, const Viewport& viewport,
                        const std::array<Vec3, 16>& joints, uint64_t poseAt, uint64_t now,
-                       const trigger::Cand& identity, std::vector<trigger::Cand>& output) {
+                       const trigger::Cand& identity, std::vector<trigger::Cand>& output,
+                       unsigned hitMask = trigger::H_All) {
     if (!dayz_camera::fresh(poseAt, now, kPoseMaxAgeUs) || !dayz_camera::validLens(camera) ||
         (identity.kind != 1 && identity.kind != 2)) return;
     const auto valid = [&](int joint) { return dayz_camera::finite(joints[size_t(joint)]); };
     const auto add = [&](int joint, Vec3 a, Vec3 b, float radius) {
+        if (!(hitMask & (1u << joint))) return;
         if (!dayz_camera::finite(a) || !dayz_camera::finite(b) || length(a, b) > 1.f) return;
         auto candidate = identity;
         candidate.bone = joint;
+        candidate.poseAt = poseAt;
         capsule(camera, viewport, a, b, radius, candidate, output);
     };
     // Conservative anatomical envelopes derived from the measured skeleton.

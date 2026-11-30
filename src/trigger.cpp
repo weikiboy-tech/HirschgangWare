@@ -1,4 +1,5 @@
 #include "trigger.h"
+#include "trigger_dwell.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -70,9 +71,10 @@ std::string gRxLine;
 bool gBtn[8] = {};
 bool gKeyHeld = false;
 int gKeyCode = 0;
-bool gHaveArmed = false;
-uint64_t gArmedId = 0;
-ULONGLONG gArmedAt = 0, gDownAt = 0, gLastShot = 0;
+Dwell gDwell;
+AimClickGate gAimClickGate;
+uint64_t gLastShotSample = 0;
+ULONGLONG gDownAt = 0, gLastShot = 0;
 ULONGLONG gOutputReleasedAt = 0;
 
 std::string exeDir() {
@@ -497,6 +499,8 @@ std::vector<std::string> portsImpl() {
 
 void closeDevice() {
     gMotion.reset();gMotionSetup=false;
+    gAimClickGate.reset();
+    gLastShotSample = 0;
     gBoxHidDown.fill(false);
     std::fill(std::begin(gBtn), std::end(gBtn), false);
     gKeyHeld = false;
@@ -648,6 +652,12 @@ void load() {
         else if (k == "radiuspx") gCfg.radiusPx = toInt(v, gCfg.radiusPx);
         else if (k == "hitmask") gCfg.hitMask = (unsigned)toInt(v, (int)gCfg.hitMask);
         else if (k == "maxdistm") gCfg.maxDistM = toInt(v, gCfg.maxDistM);
+        else if (k == "leadnearm") gCfg.leadProfile.nearSample.rangeM = toInt(v, 0);
+        else if (k == "leadnearms") gCfg.leadProfile.nearSample.flightMs = toInt(v, 0);
+        else if (k == "leadnearcm") gCfg.leadProfile.nearSample.liftCm = toInt(v, 0);
+        else if (k == "leadfarm") gCfg.leadProfile.farSample.rangeM = toInt(v, 0);
+        else if (k == "leadfarms") gCfg.leadProfile.farSample.flightMs = toInt(v, 0);
+        else if (k == "leadfarcm") gCfg.leadProfile.farSample.liftCm = toInt(v, 0);
         else if (k == "refirems") gCfg.refireMs = toInt(v, gCfg.refireMs);
         else if (k == "clickms") gCfg.clickMs = toInt(v, gCfg.clickMs);
         else if (k == "modenet") gCfg.modeNet = toBool(v, gCfg.modeNet);
@@ -704,6 +714,12 @@ void save() {
     f << "radiusPx=" << gCfg.radiusPx << "\n";
     f << "hitMask=" << gCfg.hitMask << "\n";
     f << "maxDistM=" << gCfg.maxDistM << "\n";
+    f << "leadNearM=" << gCfg.leadProfile.nearSample.rangeM << "\n";
+    f << "leadNearMs=" << gCfg.leadProfile.nearSample.flightMs << "\n";
+    f << "leadNearCm=" << gCfg.leadProfile.nearSample.liftCm << "\n";
+    f << "leadFarM=" << gCfg.leadProfile.farSample.rangeM << "\n";
+    f << "leadFarMs=" << gCfg.leadProfile.farSample.flightMs << "\n";
+    f << "leadFarCm=" << gCfg.leadProfile.farSample.liftCm << "\n";
     f << "refireMs=" << gCfg.refireMs << "\n";
     f << "clickMs=" << gCfg.clickMs << "\n";
     f << "modeNet=" << (gCfg.modeNet ? 1 : 0) << "\n";
@@ -818,7 +834,10 @@ bool moveRelative(int dx, int dy, uint64_t deadlineUs, bool verifiedImmediate) {
     std::snprintf(command,sizeof command,!gCfg.modeNet&&gMotion.cameraOnly?"km.move(%d,%d)":"km.move_now(%d,%d)",dx,dy);
     const bool sent=deviceSend(command);
     if(!sent&&!gCfg.modeNet)gMotion.fail("MAKCU movement write failed");
-    if(sent&&!gCfg.modeNet)gMotion.moved();
+    if (sent) {
+        gAimClickGate.sent(qpcUs(), gCfg.modeNet);
+        if (!gCfg.modeNet) gMotion.moved();
+    }
     return sent;
 }
 int monitorPresetCount() { return 7; }
@@ -1036,14 +1055,15 @@ const char* keySourceLabel(int slot) {
 }
 
 namespace {
-void beginClick(ULONGLONG now) {
-    if (gDownAt) return;
+bool beginClick(ULONGLONG now) {
+    if (gDownAt) return false;
     if (gCfg.cmdUp.empty() || !deviceSend(gCfg.cmdDown)) {
         gLive.clickStatus = "Click down could not be sent. Check the mouse box and click commands.";
-        return;
+        return false;
     }
     gLive.clickStatus.clear();
     gDownAt = now;
+    return true;
 }
 
 bool finishClick(ULONGLONG now) {
@@ -1063,6 +1083,7 @@ void clickOnce() {
     if (connected()) beginClick(GetTickCount64());
 }
 void disconnectDevice() {
+    gDwell.reset();
     if (gDownAt && connected()) finishClick(GetTickCount64());
     closeDevice();
     setStatus("disconnected");
@@ -1076,8 +1097,9 @@ const char* boneName(int i) {
     return (i >= 0 && i < 16) ? n[i] : "?";
 }
 
-void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionReady) {
+void update(const std::vector<Cand>& cands, float cx, float cy, uint64_t cameraAt) {
     const ULONGLONG now = GetTickCount64();
+    const bool projectionReady = dayz_camera::fresh(cameraAt, qpcUs(), dayz_camera::kProjectionMaxAgeUs);
     probeStep();
     if (gDirty && now - gDirtyAt > 600) {
         gDirty = false;
@@ -1088,16 +1110,18 @@ void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionR
     gLive.projectionReady = projectionReady;
     gLive.target = best != nullptr;
     gLive.bone = best ? best->bone : -1;
-    gLive.px = best ? std::sqrt(match.distanceSq) : 0.f;
+    gLive.px = best ? std::sqrt(std::max(0.f, match.distanceSq)) : 0.f;
     gLive.dist = best ? best->dist : 0.f;
     gLive.heldMs = 0;
     gLive.regionCount = 0;
+    gLive.holdAim = false;
+    gLive.shotGate = projectionReady ? "Trigger idle" : "Camera unavailable";
     for (const auto& candidate : cands)
         if (candidate.regionSize >= 3 && candidate.bone >= 0 && candidate.bone < 16 &&
             (gCfg.hitMask & (1u << candidate.bone))) ++gLive.regionCount;
     if (!connected()) {
-        gHaveArmed = false;
-        gArmedId = 0;
+        gDwell.reset();
+        gLive.shotGate = "Mouse device disconnected";
         if (gCfg.autoConnect && now - gLastRetry > 1500) {
             gLastRetry = now;
             openDevice();
@@ -1115,29 +1139,49 @@ void update(const std::vector<Cand>& cands, float cx, float cy, bool projectionR
     }
     if (!probing() && gCfg.useBinary && !gCfg.modeNet && (gStreamLost || now - gLastStreamOn > 10000)) sendStreams();
 
-    const bool active = gCfg.enabled && best && gLive.keyHeld;
-    if (gDownAt && (!active || now - gDownAt >= (ULONGLONG)std::max(2, gCfg.clickMs))) {
+    const uint64_t decisionAt = qpcUs();
+    const bool currentCamera = dayz_camera::fresh(cameraAt, decisionAt, dayz_camera::kProjectionMaxAgeUs);
+    const bool armed = gCfg.enabled && gLive.keyHeld && currentCamera && !gCfg.leadPreview &&
+        !gMotionSetup && !gCapture && !probing();
+    // A late transport operation can invalidate geometry between projection and output.
+    const bool poseFresh = best && dayz_camera::fresh(best->poseAt, decisionAt, 50000);
+    const bool inside = armed && poseFresh;
+    const uint64_t idleAt = gMotion.known && gMotion.idle ? gMotion.at : 0;
+    const bool movementReady = gAimClickGate.ready(cameraAt, idleAt);
+    const bool active = inside && movementReady;
+    // Stop scheduling new aim corrections while a measured interior hit is evaluated.
+    // Pending movement feedback and click release keep running.
+    gLive.holdAim = inside;
+    const uint64_t sample = active ? std::min(cameraAt, best->poseAt) : 0;
+    const auto confirmedUs = gDwell.observe(active, best ? best->id : 0, sample);
+    if (gDownAt && (!armed || now - gDownAt >= (ULONGLONG)std::max(2, gCfg.clickMs))) {
         if (!finishClick(now)) gDownAt = now;  // Retry after the configured button interval.
     }
 
-    if (!active) {
-        gHaveArmed = false;
-        gArmedId = 0;
-        return;
-    }
-    if (!gHaveArmed || gArmedId != best->id) {
-        gHaveArmed = true;
-        gArmedId = best->id;
-        gArmedAt = now;
-    }
-    gLive.heldMs = int(now - gArmedAt);
+    if (!currentCamera) gLive.shotGate = "Camera unavailable";
+    else if (armed && !best) gLive.shotGate = "Outside the configured hitbox interior";
+    else if (armed && !poseFresh) gLive.shotGate = "Waiting for a fresh target pose";
+    else if (inside && !movementReady) gLive.shotGate = "Waiting for camera after aim movement";
+    if (!active) return;
+    gLive.heldMs = int(confirmedUs / 1000);
+    gLive.shotGate = "Click interval";
     if (gDownAt || remoteMouseSettling(now)) return;
     // Ensure the device receives a distinct button-up interval between clicks.
     if (gOutputReleasedAt && now - gOutputReleasedAt < 2) return;
-    if (now - gArmedAt < (ULONGLONG)gCfg.delayMs) return;
+    if (confirmedUs < uint64_t(std::max(0, gCfg.delayMs)) * 1000) {
+        gLive.shotGate = "Waiting for confirmed overlap";
+        return;
+    }
     if (gLastShot && now - gLastShot < (ULONGLONG)std::max(1, gCfg.refireMs)) return;
+    if (sample <= gLastShotSample) {
+        gLive.shotGate = "Waiting for a new target sample";
+        return;
+    }
     gLastShot = now;
-    beginClick(now);
+    if (beginClick(now)) {
+        gLastShotSample = sample;
+        gLive.shotGate = "Click sent";
+    }
 }
 
 }  // namespace trigger
