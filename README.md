@@ -61,10 +61,16 @@ Keys: `F8` radar on/off · `Tab` collapse/expand settings sidebar · `MMB` on a 
 
 DayZ updates move a few globals; currently patched for the latest build:
 
-| thing | value |
-|---|---|
-| `World` | `0x1834B80` |
-| `NetworkClient` (roster/names) | `0x4A8E4D0` |
+| thing | value | previous |
+|---|---|---|
+| `World` | `0x1835D88` | `0x1834B80` (+0x1208) |
+| `NetworkManager` / NetClient (roster/names) | `0x4A8F700` | `0x4A8E4D0` (+0x1230) |
+| `Entity::NetworkId` | `0x684` | `0x664` |
+
+`src/esp.cpp` self-heals the two globals: `dzResolveRvas()` validates the current value, then the
+expected patch delta, then a small sweep, and writes what it picked to the log
+(`[*] rva-resolve: ... in-game|weak`). If it stays on "waiting for DayZ", read `rva-resolve`
+in `Ickza.log` and set `dz::kWorld` / `dz::kNetClient` to the value the log shows.
 
 If it says "waiting for DayZ" after a game update, these are the two values to find again.
 

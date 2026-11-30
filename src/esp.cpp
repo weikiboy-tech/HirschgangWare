@@ -163,6 +163,9 @@ ULONGLONG gDzServerTick = 0;
 ULONGLONG gDzFlushTick = 0, gDzPosSweepTick = 0, gDzLootSweepTick = 0;
 uint64_t gDzWorld = 0;
 ULONGLONG gDzWorldTick = 0;
+extern uint32_t gDzWorldRva;  // defined + resolved by dzResolveRvas() (self-healing after game patches)
+extern uint32_t gDzNcRva;
+extern uint32_t gDzNcPtrOff;  // 0x8 when the global holds a NetworkManager that owns the client at +0x8
 std::string gDzMeName;
 ULONGLONG gDzMeNameTick = 0;
 std::string gDzMeNameDraw;
@@ -503,7 +506,7 @@ bool update() {
 }
 
 namespace dz {
-constexpr uint32_t kWorld = 0x1834B80;
+constexpr uint32_t kWorld = 0x1835D88;
 constexpr uint32_t kCamera = 0x1B0;
 constexpr uint32_t kNear = 0xF70, kFar = 0x10B8;
 constexpr uint32_t kLoot = 0x2218;
@@ -517,10 +520,10 @@ constexpr uint32_t kNcServerName = 0x308;
 constexpr uint32_t kHeldA = 0x5D8;
 constexpr uint32_t kHeldB = 0x190;
 constexpr ULONGLONG kHeldMs = 500;
-constexpr uint32_t kNetClient = 0x4A8E4D0;
+constexpr uint32_t kNetClient = 0x4A8F700;
 constexpr uint32_t kNcRoster = 0x18;
 constexpr uint32_t kIdName = 0xF8;
-constexpr uint32_t kIdNetId = 0x30, kEntNetId = 0x664;
+constexpr uint32_t kIdNetId = 0x30, kEntNetId = 0x684;
 constexpr int kMaxRoster = 256;
 constexpr ULONGLONG kRosterMs = 2000;
 constexpr uint32_t kLocalLink = 0x29B0, kLocalDeref = 0x8, kLocalAdj = 0xA8;
@@ -825,8 +828,11 @@ void dzDetectMap(uint64_t world) {
 
     uint64_t nc = 0, str = 0;
     uint8_t raw[64] = {};
-    if (!gProc->read(uintptr_t(gProc->module().base + dz::kNetClient), nc) || !dz::heapPtr(nc) ||
-        !gProc->read(uintptr_t(nc + dz::kNcWorldName), str) || !dz::heapPtr(str) ||
+    if (!gProc->read(uintptr_t(gProc->module().base + gDzNcRva), nc) || !dz::heapPtr(nc))
+        return;
+    if (gDzNcPtrOff && (!gProc->read(uintptr_t(nc + gDzNcPtrOff), nc) || !dz::heapPtr(nc)))
+        return;
+    if (!gProc->read(uintptr_t(nc + dz::kNcWorldName), str) || !dz::heapPtr(str) ||
         !gProc->read(uintptr_t(str + dz::kNameText), raw, sizeof raw - 1))
         return;
     std::string text;
@@ -978,12 +984,127 @@ void readBonesWorld(uint64_t entity, int kind, uint64_t vs, std::vector<Vec3>& o
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// RVA self-healing. A game patch moves the globals; instead of waiting for a
+// new number the tool validates the current value, then the expected patch
+// delta, then a small sweep. What it picked is written to the log.
+// weak = plausible, strong = entity list / name string populated (only in game).
+// ---------------------------------------------------------------------------
+uint32_t gDzWorldRva = dz::kWorld;
+uint32_t gDzNcRva = dz::kNetClient;
+uint32_t gDzNcPtrOff = 0;
+bool gDzRvaResolved = false;
+ULONGLONG gDzRvaNextTry = 0;
+
+bool dzWorldOk(uintptr_t base, uint32_t rva, bool* strong) {
+    uint64_t w = 0, cam = 0, nr[2] = {};
+    if (!gProc->read(base + rva, &w, 8) || !dz::heapPtr(w)) return false;
+    if (!gProc->read(w + dz::kCamera, &cam, 8) || !dz::heapPtr(cam)) return false;
+    if (strong) *strong = false;
+    if (!gProc->read(w + dz::kNear, nr, 16)) return true;
+    const uint64_t n = nr[1] & 0xFFFFFFFF;
+    if (strong && dz::heapPtr(nr[0]) && n > 0 && n <= dz::kMaxEnts) *strong = true;
+    return true;
+}
+
+bool dzNcOk(uintptr_t base, uint32_t rva, uint32_t* offOut, bool* strong) {
+    for (const uint32_t off : {0u, 0x8u}) {
+        uint64_t nc = 0, str = 0;
+        uint8_t raw[24] = {};
+        if (!gProc->read(base + rva, &nc, 8) || !dz::heapPtr(nc)) continue;
+        if (off) {
+            uint64_t cl = 0;
+            if (!gProc->read(nc + off, &cl, 8) || !dz::heapPtr(cl)) continue;
+            nc = cl;
+        }
+        if (!gProc->read(nc + dz::kNcWorldName, &str, 8) || !dz::heapPtr(str)) continue;
+        if (offOut) *offOut = off;
+        if (strong) *strong = false;
+        if (!gProc->read(str + dz::kNameText, raw, sizeof raw - 1)) return true;
+        if (strong && raw[0] >= 0x20 && raw[0] < 0x7F) *strong = true;
+        return true;
+    }
+    return false;
+}
+
+void dzResolveRvas(bool force) {
+    if (!gProc) return;
+    if (gDzRvaResolved && !force) return;
+    if (!force && gDzRvaNextTry && GetTickCount64() < gDzRvaNextTry) return;
+    const uintptr_t base = gProc->module().base;
+    const ULONGLONG t0 = GetTickCount64();
+    bool wStrong = false, nStrong = false;
+
+    // World: keep what we have; try the expected patch deltas for a strong hit; sweep only if dead
+    bool wOk = dzWorldOk(base, gDzWorldRva, &wStrong);
+    if (!wStrong) {
+        static const uint32_t deltas[] = {0x1208, 0x1230, 0x1000, 0x134B8, 0x13550, -0x1000, -0x2000, 0x2000};
+        for (uint32_t d : deltas) {
+            const uint32_t rva = uint32_t(int32_t(gDzWorldRva) + int32_t(d));
+            bool s = false;
+            if (dzWorldOk(base, rva, &s) && s) {
+                gDzWorldRva = rva;
+                wStrong = true;
+                wOk = true;
+                break;
+            }
+        }
+    }
+    if (!wOk) {
+        for (int off = -0x4000; off <= 0x4000 && !wOk; off += 8) {
+            const uint32_t rva = uint32_t(int32_t(dz::kWorld) + off);
+            bool s = false;
+            if (dzWorldOk(base, rva, &s)) {
+                gDzWorldRva = rva;
+                wStrong = s;
+                wOk = true;
+            }
+        }
+    }
+
+    // NetClient: keep what we have, else the constant, else a small sweep
+    bool nOk = dzNcOk(base, gDzNcRva, &gDzNcPtrOff, &nStrong);
+    if (!nOk) nOk = dzNcOk(base, dz::kNetClient, &gDzNcPtrOff, &nStrong);
+    if (nOk && nStrong) gDzNcRva = dz::kNetClient;
+    if (!nOk) {
+        const uint32_t probes[3] = {dz::kNetClient, uint32_t(dz::kNetClient - 0x1230), uint32_t(dz::kNetClient + 0x1230)};
+        for (const uint32_t rva : probes) {  // once: what is actually there
+            uint64_t p = 0, c8 = 0, s38 = 0;
+            if (gProc->read(base + rva, &p, 8) && dz::heapPtr(p)) {
+                gProc->read(p + 8, &c8, 8);
+                gProc->read((dz::heapPtr(c8) ? c8 : p) + dz::kNcWorldName, &s38, 8);
+            }
+            logLine("[*] nc-probe 0x%X: ptr=0x%llX next=0x%llX name=0x%llX", rva, (unsigned long long)p, (unsigned long long)c8,
+                    (unsigned long long)s38);
+        }
+        for (int off = -0x4000; off <= 0x4000 && !nOk; off += 8) {
+            const uint32_t rva = uint32_t(int32_t(dz::kNetClient) + off);
+            bool s = false;
+            if (!dzNcOk(base, rva, &gDzNcPtrOff, &s)) continue;
+            if (s) {
+                gDzNcRva = rva;
+                nOk = true;
+            } else if (!gDzNcRva) {
+                gDzNcRva = rva;  // remember the first plausible one
+                nStrong = false;
+                nOk = true;
+            }
+        }
+    }
+
+    logLine("[*] rva-resolve: World=0x%X (%s) NetClient=0x%X ptrOff=0x%X (%s) in %llu ms", gDzWorldRva, wStrong ? "in-game" : "weak",
+            gDzNcRva, gDzNcPtrOff, nStrong ? "in-game" : "weak", (unsigned long long)(GetTickCount64() - t0));
+    gDzRvaResolved = wStrong && nStrong;
+    gDzRvaNextTry = GetTickCount64() + (gDzRvaResolved ? 60000 : 20000);
+}
+
 void scanDayz(DzSnap& out, const char*& stage) {
     const uintptr_t base = gProc->module().base;
     const ULONGLONG now = GetTickCount64();
+    dzResolveRvas(false);
     uint64_t world = gDzWorld;
     if (!world || now - gDzWorldTick >= 1000) {
-        std::vector<Process::ReadReq> wreq = {{base + dz::kWorld, &world, 8}};
+        std::vector<Process::ReadReq> wreq = {{base + gDzWorldRva, &world, 8}};
         gProc->readMany(wreq);
         stage = "World pointer unreadable or null (in game?)";
         if (!wreq[0].ok || !dz::heapPtr(world)) { gDzWorld = 0; return; }
@@ -1416,7 +1537,9 @@ void scanDayz(DzSnap& out, const char*& stage) {
         std::unordered_map<uint32_t, std::string> fresh;
         bool rosterRead = false;
         uint64_t nc = 0, arr = 0;
-        if (gProc->read(uintptr_t(base + dz::kNetClient), nc) && dz::heapPtr(nc) && gProc->read(uintptr_t(nc + dz::kNcRoster), arr) &&
+        if (gProc->read(uintptr_t(base + gDzNcRva), nc) && dz::heapPtr(nc) &&
+            (!gDzNcPtrOff || (gProc->read(uintptr_t(nc + gDzNcPtrOff), nc) && dz::heapPtr(nc))) &&
+            gProc->read(uintptr_t(nc + dz::kNcRoster), arr) &&
             dz::heapPtr(arr)) {
             int32_t cnt = 0;
             gProc->read(uintptr_t(nc + dz::kNcRoster + 8), cnt);
@@ -1542,7 +1665,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
         uint64_t nc = 0, str = 0;
         uint8_t tb[kSName] = {};
         std::string best;
-        if (gProc->read(uintptr_t(base + dz::kNetClient), nc) && dz::heapPtr(nc) &&
+        if (gProc->read(uintptr_t(base + gDzNcRva), nc) && dz::heapPtr(nc) &&
+            (!gDzNcPtrOff || (gProc->read(uintptr_t(nc + gDzNcPtrOff), nc) && dz::heapPtr(nc))) &&
             gProc->read(uintptr_t(nc + dz::kNcServerName), str) && dz::heapPtr(str) &&
             gProc->read(uintptr_t(str + dz::kNameText), tb, kSName - 1))
             best = cleanName(tb, kSName);
@@ -2314,7 +2438,7 @@ void runDiscoverSweep(const std::string& nameArg) {
     DiscoverConfig cfg;
     cfg.requireGlobal = false;
     cfg.chains = true;
-    cfg.worldRva = dz::kWorld;
+    cfg.worldRva = gDzWorldRva;
     cfg.tables = {{"near", dz::kNear}, {"far", dz::kFar}};
     cfg.localLink = dz::kLocalLink;
     cfg.localDeref = dz::kLocalDeref;
