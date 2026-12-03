@@ -93,6 +93,7 @@ struct Box {
     Skeleton skel;
     int kind = 0;
     uint64_t id = 0;
+    uint32_t trackId = 0;
     int health = player_health::unknown;
     bool positionOnly = false;
 };
@@ -105,6 +106,7 @@ bool gDma = false;
 bool gFull = false;
 bool gForceGdi = false;
 bool gWantSweep = false;
+bool gWantPoseTrace = false;
 std::unique_ptr<GpuRenderer> gGpu;
 int gGpuFails = 0;
 HWND gOverlay = nullptr, gGame = nullptr;
@@ -162,12 +164,11 @@ ULONGLONG gDzMeNameTick = 0;
 std::string gDzMeNameDraw;
 std::string gDzMeHeldDraw;
 std::shared_ptr<const std::vector<std::string>> gDzOnlineDraw;
-struct DzBoneChain {
-    uint64_t skel = 0, anim = 0, arr = 0;
-};
+using DzBoneChain = overlay_skeleton::PoseSource;
+enum class PoseRead { NotDue, Accepted, RootUnavailable, ChainUnavailable, SourceChanged, JointsRejected };
 std::unordered_map<uint64_t, DzBoneChain> gDzEntChain;
 std::unordered_map<uint64_t, std::array<Vec3, kPoseSampleCount>> gDzEntJointOfs;
-std::unordered_map<uint64_t, uint64_t> gDzEntReadUs, gDzEntBoneUs;
+std::unordered_map<uint64_t, uint64_t> gDzEntReadUs;
 std::unordered_map<uint64_t, uint64_t> gDzEntJointUs;
 std::unordered_map<uint64_t, bool> gDzEntDead;
 Vec3 gDzOmega{}, gDzVel{};
@@ -183,6 +184,7 @@ struct DzSnap {
     uint64_t world = 0;
     uint64_t cam = 0;
     uint64_t tUs = 0;
+    uint64_t publishedUs = 0;
     bool haveMe = false;
     Vec3 me{};
     std::string meName;
@@ -203,6 +205,9 @@ struct DzSnap {
         int health = player_health::unknown;
         bool hasBones = false;
         uint64_t jointsUs = 0;
+        PoseRead poseRead = PoseRead::NotDue;
+        uint64_t poseRequestedAt = 0;
+        uint32_t validJoints = 0, rejectedJoints = 0;
         Vec3 joints[DJ_Count];
         std::array<Vec3, 2> overlayHips{};
     };
@@ -916,23 +921,22 @@ Vec3 boneToWorld(const float tf[12], const Vec3& l) {
             tf[11] + l.x * tf[2] + l.y * tf[5] + l.z * tf[8]};
 }
 
-bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Process::ReadReq* rq, size_t count) {
+bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local,
+                 const Process::ReadReq* rq, size_t count, uint64_t sampledAt) {
     std::array<Vec3, DJ_Count> j;
-    bool any = false;
+    const Vec3 root{tf[9], tf[10], tf[11]};
     for (int b = 0; b < DJ_Count; ++b) {
         if (!rq[b].ok) { j[b] = {NAN, NAN, NAN}; continue; }
-        j[b] = boneToWorld(tf, local[b]);
-        const float dx = j[b].x - tf[9], dy = j[b].y - tf[10], dz2 = j[b].z - tf[11];
-        if (!(dx * dx + dy * dy + dz2 * dz2 < 5.f * 5.f)) return false;
-        any = true;
+        j[b] = overlay_skeleton::validatedJoint(boneToWorld(tf, local[b]), root);
+        if (dayz_camera::finite(j[b])) e.validJoints |= uint32_t(1) << b;
+        else e.rejectedJoints |= uint32_t(1) << b;
     }
-    if (!any) return false;
+    if (!overlay_skeleton::hasMeasuredLink(j, dz::kDzSkelBones, DJ_Pelvis)) return false;
     std::array<Vec3, kPoseSampleCount> ofs;
     for (int b = 0; b < DJ_Count; ++b) {
         e.joints[b] = j[b];
         ofs[b] = {j[b].x - tf[9], j[b].y - tf[10], j[b].z - tf[11]};
     }
-    const Vec3 root{tf[9], tf[10], tf[11]};
     for (size_t side = 0; side < e.overlayHips.size(); ++side) {
         const size_t sample = DJ_Count + side;
         Vec3 point{NAN, NAN, NAN};
@@ -944,7 +948,7 @@ bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Proc
         ofs[sample] = dz::vsub(point, root);
     }
     e.hasBones = true;
-    e.jointsUs = qpcUs();
+    e.jointsUs = sampledAt;
     gDzEntJointUs[e.ptr] = e.jointsUs;
     gDzEntJointOfs[e.ptr] = ofs;
     return true;
@@ -965,48 +969,83 @@ size_t queueJointReads(std::vector<Process::ReadReq>& reqs, uint64_t arr, int ki
 void clearJointPose(uint64_t entity) {
     gDzEntJointUs.erase(entity);
     gDzEntJointOfs.erase(entity);
-    gDzEntBoneUs.erase(entity);
 }
 
 struct BoneJob {
     uint64_t ent;
     int kind;
     size_t entIdx;
-    size_t first = 0, count = 0;
+    size_t first = SIZE_MAX, count = 0;
     float tf[12] = {};
-    uint64_t skel = 0, anim = 0, arr = 0, arrNow = 0;
+    uint64_t visualState = 0, currentVisualState = 0;
+    DzBoneChain source, current;
 };
+
+void queuePoseSourceChecks(std::vector<Process::ReadReq>& reqs, uint64_t entity, int kind,
+                           const DzBoneChain& source, DzBoneChain& current) {
+    reqs.push_back({uintptr_t(entity + (kind == 1 ? dz::kSkelPlayer : dz::kSkelInfected)), &current.skel, 8});
+    reqs.push_back({uintptr_t(source.skel + dz::kAnimClass), &current.anim, 8});
+    reqs.push_back({uintptr_t(source.anim + dz::kMatrixArray), &current.arr, 8});
+}
 
 void readBonesBatch(std::vector<BoneJob>& jobs, DzSnap& out) {
     if (jobs.empty()) return;
     std::vector<Process::ReadReq> reqs;
 
-    for (auto& j : jobs) reqs.push_back({uintptr_t(j.ent + (j.kind == 1 ? dz::kSkelPlayer : dz::kSkelInfected)), &j.skel, 8});
+    for (auto& j : jobs)
+        reqs.push_back({uintptr_t(j.ent + (j.kind == 1 ? dz::kSkelPlayer : dz::kSkelInfected)), &j.source.skel, 8});
     gProc->readMany(reqs);
+    for (size_t i = 0; i < jobs.size(); ++i)
+        if (!reqs[i].ok || !dz::heapPtr(jobs[i].source.skel)) jobs[i].source.skel = 0;
 
     reqs.clear();
-    for (auto& j : jobs) reqs.push_back({uintptr_t((dz::heapPtr(j.skel) ? j.skel : 0) + dz::kAnimClass), &j.anim, 8});
+    for (auto& j : jobs)
+        if (j.source.skel) reqs.push_back({uintptr_t(j.source.skel + dz::kAnimClass), &j.source.anim, 8});
     gProc->readMany(reqs);
+    for (const auto& req : reqs) {
+        auto& value = *static_cast<uint64_t*>(req.out);
+        if (!req.ok || !dz::heapPtr(value)) value = 0;
+    }
 
     reqs.clear();
-    for (auto& j : jobs) reqs.push_back({uintptr_t((dz::heapPtr(j.anim) ? j.anim : 0) + dz::kMatrixArray), &j.arr, 8});
+    for (auto& j : jobs)
+        if (j.source.anim) reqs.push_back({uintptr_t(j.source.anim + dz::kMatrixArray), &j.source.arr, 8});
     gProc->readMany(reqs);
+    for (const auto& req : reqs) {
+        auto& value = *static_cast<uint64_t*>(req.out);
+        if (!req.ok || !dz::heapPtr(value)) value = 0;
+    }
 
     reqs.clear();
     std::vector<std::array<Vec3, kPoseSampleCount>> locals(jobs.size());
     for (size_t k = 0; k < jobs.size(); ++k) {
-        const uint64_t arr = dz::heapPtr(jobs[k].arr) ? jobs[k].arr : 0;
-        jobs[k].first = reqs.size();
-        jobs[k].count = queueJointReads(reqs, arr, jobs[k].kind, locals[k]);
-        reqs.push_back({uintptr_t((dz::heapPtr(jobs[k].anim) ? jobs[k].anim : 0) + dz::kMatrixArray), &jobs[k].arrNow, 8});
+        auto& j = jobs[k];
+        if (!j.source.arr) continue;
+        j.first = reqs.size();
+        j.count = queueJointReads(reqs, j.source.arr, j.kind, locals[k]);
+        queuePoseSourceChecks(reqs, j.ent, j.kind, j.source, j.current);
+        reqs.push_back({uintptr_t(j.ent + dz::kVisualState), &j.currentVisualState, 8});
     }
     gProc->readMany(reqs);
+    const uint64_t sampledAt = qpcUs();
 
     for (size_t k = 0; k < jobs.size(); ++k) {
-        const size_t first = jobs[k].first;
-        if (!overlay_skeleton::sameSource(jobs[k].arr, jobs[k].arrNow, reqs[first + jobs[k].count].ok)) continue;
-        if (placeJoints(out.ents[jobs[k].entIdx], jobs[k].tf, locals[k].data(), &reqs[first], jobs[k].count))
-            gDzEntChain[jobs[k].ent] = {jobs[k].skel, jobs[k].anim, jobs[k].arr};
+        const auto& j = jobs[k];
+        auto& entity = out.ents[j.entIdx];
+        entity.poseRead = PoseRead::ChainUnavailable;
+        if (j.first == SIZE_MAX) continue;
+        const size_t check = j.first + j.count;
+        if (!reqs[check].ok || !reqs[check + 1].ok || !reqs[check + 2].ok || !reqs[check + 3].ok) continue;
+        if (!j.source.matches(j.current) || j.visualState != j.currentVisualState) {
+            entity.poseRead = PoseRead::SourceChanged;
+            clearJointPose(j.ent);
+            continue;
+        }
+        entity.poseRead = PoseRead::JointsRejected;
+        if (placeJoints(entity, j.tf, locals[k].data(), &reqs[j.first], j.count, sampledAt)) {
+            entity.poseRead = PoseRead::Accepted;
+            gDzEntChain[j.ent] = j.source;
+        }
     }
 }
 
@@ -1168,7 +1207,6 @@ void scanDayz(DzSnap& out, const char*& stage) {
             gDzEntChain.clear();
             gDzEntJointOfs.clear();
             gDzEntJointUs.clear();
-            gDzEntBoneUs.clear();
             gDzServerTick = 0;
         }
         gDzWorld = world;
@@ -1286,7 +1324,6 @@ void scanDayz(DzSnap& out, const char*& stage) {
         prune(gDzEntChain);
         prune(gDzEntJointUs);
         prune(gDzEntReadUs);
-        prune(gDzEntBoneUs);
         prune(gDzEntDead);
     }
 
@@ -1335,34 +1372,6 @@ void scanDayz(DzSnap& out, const char*& stage) {
     struct PositionRead { size_t req; uint64_t visualState; };
     std::vector<size_t> posTarget;
     std::vector<PositionRead> posRead;
-    reqs.clear();
-    size_t notDue = 0;
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const uint64_t ptr = targets[i].ptr;
-        const auto vit = gDzEntVs.find(ptr);
-        const bool haveVs = vit != gDzEntVs.end() && dz::heapPtr(vit->second);
-        const auto pit = gDzEntPos.find(ptr);
-        bool due = ptr == local || !camFresh || pit == gDzEntPos.end() || !gDzEntDead.count(ptr);
-        if (!due) {
-            const float d = camDist(pit->second);
-            uint64_t budget = 0;
-            if (d > readRange) budget = dz::kOutUs;
-            else if (d > dz::kNearM) {
-                const bool vis = dzMaybeVisible(cs.c, pit->second);
-                budget = !vis ? dz::kOffUs : d <= dz::kMidM ? dz::kMidUs : dz::kFarVisUs;
-            }
-            const auto rit = gDzEntReadUs.find(ptr);
-            due = rit == gDzEntReadUs.end() || schedUs - rit->second >= budget;
-        }
-        if (!due && haveVs) { ++notDue; continue; }
-        flagReq[i] = reqs.size();
-        reqs.push_back({uintptr_t(ptr + dz::kFlags), flags[i].data(), 16});
-        if (!haveVs) continue;
-        posTarget.push_back(i);
-        posRead.push_back({reqs.size(), vit->second});
-        reqs.push_back({uintptr_t(vit->second + dz::kVsTransform), tfs[i].data(), 48});
-    }
-
     const int triggerBoneRange = gDzTriggerBoneRange.load(std::memory_order_relaxed);
     const int assistBoneRange = gAssistBoneRange.load(std::memory_order_relaxed);
     const bool overlayBones = gSettings.skeleton || gClutchBones.load(std::memory_order_relaxed);
@@ -1374,36 +1383,55 @@ void scanDayz(DzSnap& out, const char*& stage) {
         std::array<Vec3, kPoseSampleCount> local;
     };
     std::vector<BoneRead> boneReads;
-    boneReads.reserve(posTarget.size());
+    boneReads.reserve(targets.size());
     std::vector<char> wantSkel(targets.size(), 0);
-    if (wantBones) {
-        for (const size_t i : posTarget) {
-            if (targets[i].kind == 0 || targets[i].kind > 2) continue;
-            const auto pit = gDzEntPos.find(targets[i].ptr);
-            if (pit == gDzEntPos.end()) continue;
-            const Vec3& p = pit->second;
-            const float d = camDist(p);
-            // Clutch alone needs human bones, never extra infected bone reads.
-            if (targets[i].kind == 2 && !gSettings.skeleton && (triggerBoneRange <= 0 || d > float(triggerBoneRange) + 10.f)) continue;
-            if (d > boneRange + 10.f) continue;
-            if (camFresh && !dzMaybeVisible(cs.c, p)) continue;
-            wantSkel[i] = 1;
-            const auto cit = gDzEntChain.find(targets[i].ptr);
-            if (cit == gDzEntChain.end()) continue;
-            if (camFresh && d > dz::kNearM && gDzEntJointOfs.count(targets[i].ptr)) {
-                const auto bit = gDzEntBoneUs.find(targets[i].ptr);
-                if (bit != gDzEntBoneUs.end() && schedUs - bit->second < dz::kBoneMidUs) continue;
-            }
-            gDzEntBoneUs[targets[i].ptr] = schedUs;
-            BoneRead& br = boneReads.emplace_back();
-            br.ti = i;
-            br.req = reqs.size();
-            br.source = cit->second;
-            br.count = queueJointReads(reqs, br.source.arr, targets[i].kind, br.local);
-            reqs.push_back({uintptr_t(targets[i].ptr + (targets[i].kind == 1 ? dz::kSkelPlayer : dz::kSkelInfected)), &br.current.skel, 8});
-            reqs.push_back({uintptr_t(br.source.skel + dz::kAnimClass), &br.current.anim, 8});
-            reqs.push_back({uintptr_t(br.source.anim + dz::kMatrixArray), &br.current.arr, 8});
+    reqs.clear();
+    size_t notDue = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto [ptr, kind] = targets[i];
+        const auto vit = gDzEntVs.find(ptr);
+        const bool haveVs = vit != gDzEntVs.end() && dz::heapPtr(vit->second);
+        const auto pit = gDzEntPos.find(ptr);
+        const auto death = gDzEntDead.find(ptr);
+        const bool havePosition = pit != gDzEntPos.end();
+        const float distance = havePosition ? camDist(pit->second) : 0.f;
+        const bool visible = !camFresh || !havePosition ||
+            (distance <= readRange && dzMaybeVisible(cs.c, pit->second));
+        bool positionDue = ptr == local || !camFresh || !havePosition || death == gDzEntDead.end();
+        if (!positionDue) {
+            uint64_t budget = 0;
+            if (distance > readRange) budget = dz::kOutUs;
+            else if (distance > dz::kNearM) budget = !visible ? dz::kOffUs :
+                distance <= dz::kMidM ? dz::kMidUs : dz::kFarVisUs;
+            const auto rit = gDzEntReadUs.find(ptr);
+            positionDue = rit == gDzEntReadUs.end() || schedUs - rit->second >= budget;
         }
+        const bool poseEligible = wantBones && haveVs && havePosition && visible &&
+            (death == gDzEntDead.end() || !death->second) && distance <= boneRange + 10.f &&
+            (kind == 1 || (kind == 2 && (gSettings.skeleton ||
+             (triggerBoneRange > 0 && distance <= float(triggerBoneRange) + 10.f))));
+        const auto previousPose = poseEligible ? gDzEntJointUs.find(ptr) : gDzEntJointUs.end();
+        const uint64_t acceptedAt = previousPose == gDzEntJointUs.end() ? 0 : previousPose->second;
+        const uint64_t poseInterval = camFresh && distance > dz::kNearM ? dz::kBoneMidUs : 0;
+        const auto due = overlay_skeleton::samplesDue(positionDue, poseEligible, acceptedAt, schedUs, poseInterval);
+        if (!due.position && haveVs) { ++notDue; continue; }
+
+        flagReq[i] = reqs.size();
+        reqs.push_back({uintptr_t(ptr + dz::kFlags), flags[i].data(), 16});
+        if (!haveVs) continue;
+        posTarget.push_back(i);
+        posRead.push_back({reqs.size(), vit->second});
+        reqs.push_back({uintptr_t(vit->second + dz::kVsTransform), tfs[i].data(), 48});
+        if (!due.pose) continue;
+        wantSkel[i] = 1;
+        const auto cit = gDzEntChain.find(ptr);
+        if (cit == gDzEntChain.end()) continue;
+        auto& br = boneReads.emplace_back();
+        br.ti = i;
+        br.req = reqs.size();
+        br.source = cit->second;
+        br.count = queueJointReads(reqs, br.source.arr, kind, br.local);
+        queuePoseSourceChecks(reqs, ptr, kind, br.source, br.current);
     }
     if (!reqs.empty()) gProc->readMany(reqs);
     const uint64_t posNowUs = qpcUs();
@@ -1420,11 +1448,12 @@ void scanDayz(DzSnap& out, const char*& stage) {
             continue;
         }
         if (!reqs[posRead[k].req].ok) continue;
+        const std::array<float, 12>& tf = tfs[posTarget[k]];
+        const Vec3 np{tf[9], tf[10], tf[11]};
+        if (!overlay_skeleton::validPosition(np)) continue;
         tfOk[i] = 1;
         gDzEntReadUs[ptr] = posNowUs;
-        const std::array<float, 12>& tf = tfs[posTarget[k]];
         gDzEntFwd[ptr] = {tf[6], tf[8]};
-        const Vec3 np{tf[9], tf[10], tf[11]};
         const auto oldP = gDzEntPos.find(ptr);
         const auto oldT = gDzEntPosUs.find(ptr);
         if (oldP != gDzEntPos.end() && oldT != gDzEntPosUs.end()) {
@@ -1511,6 +1540,10 @@ void scanDayz(DzSnap& out, const char*& stage) {
             ee.posUs = tIt != gDzEntPosUs.end() ? tIt->second : posNowUs;
             const auto rootRead = gDzEntReadUs.find(ptr);
             if (rootRead != gDzEntReadUs.end()) ee.rootUs = rootRead->second;
+            if (wantSkel[i]) {
+                ee.poseRequestedAt = schedUs;
+                ee.poseRead = tfOk[i] ? PoseRead::ChainUnavailable : PoseRead::RootUnavailable;
+            }
             const auto nIt = gDzEntName.find(ptr);
             if (ee.kind == 1) {
                 // A character/model name is not a player's network identity.
@@ -1530,17 +1563,18 @@ void scanDayz(DzSnap& out, const char*& stage) {
     for (BoneRead& br : boneReads) {
         const uint64_t ptr = targets[br.ti].ptr;
         if (entOf[br.ti] == SIZE_MAX || !tfOk[br.ti]) continue;
+        auto& entity = out.ents[entOf[br.ti]];
         const size_t check = br.req + br.count;
         if (!reqs[check].ok || !reqs[check+1].ok || !reqs[check+2].ok) continue;
-        if (!overlay_skeleton::sameSource(br.source.skel, br.current.skel, true) ||
-            !overlay_skeleton::sameSource(br.source.anim, br.current.anim, true) ||
-            !overlay_skeleton::sameSource(br.source.arr, br.current.arr, true)) {
+        if (!br.source.matches(br.current)) {
             clearJointPose(ptr);
             gDzEntChain.erase(ptr);
+            wantSkel[br.ti] = 0;
+            entity.poseRead = PoseRead::SourceChanged;
             continue;
         }
-        if (!placeJoints(out.ents[entOf[br.ti]], tfs[br.ti].data(), br.local.data(), &reqs[br.req], br.count))
-            gDzEntChain.erase(ptr);
+        entity.poseRead = placeJoints(entity, tfs[br.ti].data(), br.local.data(), &reqs[br.req], br.count, posNowUs)
+            ? PoseRead::Accepted : PoseRead::JointsRejected;
     }
     std::vector<BoneJob> boneJobs;
     for (size_t i = 0; i < targets.size(); ++i) {
@@ -1549,6 +1583,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
         j.ent = targets[i].ptr;
         j.kind = targets[i].kind;
         j.entIdx = entOf[i];
+        j.visualState = gDzEntVs.at(j.ent);
         std::memcpy(j.tf, tfs[i].data(), sizeof j.tf);
     }
     if (!boneJobs.empty()) {
@@ -2537,6 +2572,12 @@ struct DrawCounts {
     size_t invalidPosition = 0, outOfRange = 0, offscreen = 0, projectedMarkers = 0, rejectedLegPoints = 0;
 };
 
+bool hasProjectedSkeleton(const Skeleton& s) {
+    const bool upperLeg = (s.ok[DJ_Pelvis] || s.ok[DJ_Spine]) && (s.ok[DJ_LHip] || s.ok[DJ_RHip]);
+    return upperLeg || std::any_of(std::begin(dz::kDzSkelBones), std::end(dz::kDzSkelBones),
+        [&](const auto& bone) { return s.ok[bone.first] && s.ok[bone.second]; });
+}
+
 DrawCounts projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
     gBoxes.clear();
     DrawCounts counts;
@@ -2584,6 +2625,7 @@ DrawCounts projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
         b.kind = ent.kind;
         b.health = ent.health;
         b.id = ent.ptr;
+        b.trackId = ent.webTrackId;
         overlay_skeleton::Bounds body;
         if (ent.hasBones) {
             if (preview && ent.kind == 1 && b.enemy && (!gDzLeadTarget || gDzLeadTarget == ent.ptr) &&
@@ -2811,7 +2853,13 @@ void dzReadLoop() {
         const ULONGLONG t = GetTickCount64();
         if (t - lastAlive >= 500) {
             lastAlive = t;
+            const uint64_t began = gWantPoseTrace ? qpcUs() : 0;
             const bool alive = gProc->alive();
+            if (began) {
+                const uint64_t ended = qpcUs();
+                if (ended - began >= 8000)
+                    logLine("[pose-timing] liveness begin=%llu end=%llu", began, ended);
+            }
             miss = alive ? 0 : miss + 1;
             const char* detail = gProc->aliveDetail();
             if (detail != lastAliveDetail || miss == 1 || miss == 4) {
@@ -2840,12 +2888,19 @@ void dzReadLoop() {
         scanDayz(s, stage);
         {
             std::lock_guard<std::mutex> lk(gDzSnapMx);
+            s.publishedUs = qpcUs();
             gDzSnap = std::move(s);
         }
 #ifndef HIRSCHGANGWARE_NO_DIAG
         const uint64_t publishedAt = qpcUs();
 #endif
+        const uint64_t maintainBegan = gWantPoseTrace ? qpcUs() : 0;
         gProc->maintain();
+        if (maintainBegan) {
+            const uint64_t ended = qpcUs();
+            if (ended - maintainBegan >= 8000)
+                logLine("[pose-timing] maintenance begin=%llu end=%llu", maintainBegan, ended);
+        }
 #ifndef HIRSCHGANGWARE_NO_DIAG
         QueryPerformanceCounter(&b);
         const double ms = double(b.QuadPart - a.QuadPart) * 1000.0 / double(qpf.QuadPart);
@@ -3207,6 +3262,61 @@ void updateAimAssist(const DzSnap& snap,const DzCamShare& camera) {
     if(runtime.calibration.running() || feedback.restoring || (live.active&&!config.dryRun))trigger::serviceMotion();
 }
 
+#ifndef HIRSCHGANGWARE_NO_DIAG
+void traceOverlayPose(const DzSnap& snap, const DzCamShare& camera, bool holdingVisual, bool gotCam) {
+    static uint64_t world = 0, lastVisibleAt = 0, lastLogAt = 0;
+    static uint32_t track = 0;
+    static const char* lastDraw = nullptr;
+    static PoseRead lastRead = PoseRead::NotDue;
+    const uint64_t now = qpcUs();
+    if (world != snap.world) {
+        world = snap.world;
+        track = 0;
+        lastLogAt = 0;
+    }
+    if (!world) return;
+    const auto findBox = [&]() {
+        return std::find_if(gBoxes.begin(), gBoxes.end(),
+            [&](const Box& box) { return box.kind == 1 && box.trackId == track; });
+    };
+    auto box = findBox();
+    if (gotCam && !holdingVisual && (!track || (box == gBoxes.end() && now - lastVisibleAt >= 1500000))) {
+        const float x = crosshair::center(gView.left, gView.right);
+        const float y = crosshair::center(gView.top, gView.bottom);
+        float best = INFINITY;
+        for (auto it = gBoxes.begin(); it != gBoxes.end(); ++it) {
+            if (it->kind != 1 || !it->trackId) continue;
+            const float dx = it->x + it->w * .5f - x, dy = it->y + it->h * .5f - y;
+            const float distance = dx * dx + dy * dy;
+            if (distance < best) { best = distance; box = it; }
+        }
+        if (box != gBoxes.end()) {
+            track = box->trackId;
+            lastLogAt = 0;
+        }
+    }
+    if (!track) return;
+    if (box != gBoxes.end() && !holdingVisual) lastVisibleAt = now;
+    const auto observer = std::find_if(snap.ents.begin(), snap.ents.end(),
+        [&](const DzSnap::E& entity) { return entity.webTrackId == track; });
+    const auto* entity = observer == snap.ents.end() ? nullptr : &*observer;
+    const char* draw = holdingVisual ? "held-camera" : !gotCam ? "camera-missing" :
+        !entity ? "entity-missing" : box == gBoxes.end() ? "not-projected" :
+        hasProjectedSkeleton(box->skel) ? "pose" : "position-only";
+    const auto poseRead = entity ? entity->poseRead : PoseRead::NotDue;
+    if (lastLogAt && (now - lastLogAt < 50000 ||
+        (lastDraw == draw && lastRead == poseRead && now - lastLogAt < 250000))) return;
+    lastLogAt = now;
+    lastDraw = draw;
+    lastRead = poseRead;
+    const char* reads[]{"not-due", "accepted", "root-unavailable", "chain-unavailable", "source-changed", "joints-rejected"};
+    logLine("[pose-timing] now=%llu track=%u draw=%s read=%s requested=%llu root=%llu pose=%llu scan=%llu published=%llu camera=%llu valid=%04X rejected=%04X",
+        now, track, draw, reads[static_cast<size_t>(poseRead)], entity ? entity->poseRequestedAt : 0,
+        entity ? entity->rootUs : 0, entity ? entity->jointsUs : 0, snap.tUs, snap.publishedUs, camera.tUs,
+        entity ? entity->validJoints : 0, entity ? entity->rejectedJoints : 0);
+}
+#endif
+
 bool drawDayzFrame() {
     const auto& trig = trigger::cfg();
     const int triggerRange = trig.enabled || trig.moduleOpen || trig.showRegions
@@ -3398,6 +3508,7 @@ bool drawDayzFrame() {
         lastFps = now;
     }
 #ifndef HIRSCHGANGWARE_NO_DIAG
+    if (gWantPoseTrace) traceOverlayPose(snap, cs, holdingVisual, gotCam);
     static ULONGLONG lastRlog = lastFps;
     static unsigned projectionMisses = 0, heldVisualFrames = 0, entityTableMisses = 0, peakAgeUs = 0;
     projectionMisses += !gotCam;
@@ -3740,9 +3851,7 @@ void drawScene(Canvas& cv) {
             return overlay_skeleton::upperLeg(present(DJ_Pelvis), present(DJ_Spine), present(hip));
         };
         const auto left = leg(DJ_LHip), right = leg(DJ_RHip);
-        const bool realBones = left.valid() || right.valid() ||
-            std::any_of(std::begin(dz::kDzSkelBones), std::end(dz::kDzSkelBones),
-                [&](const auto& bone) { return s.ok[bone.first] && s.ok[bone.second]; });
+        const bool realBones = hasProjectedSkeleton(s);
         if (!policy.entity(b.kind, realBones)) continue;
         const COLORREF col = b.kind == 1 && b.enemy ? gSettings.enemyColor : dzKindColor(b.kind, b.enemy);
         const auto caption = [&](const char* text, const RECT& bounds, UINT align) {
@@ -4026,7 +4135,6 @@ void stopEsp() {
     gDzEntJointOfs.clear();
     gDzEntJointUs.clear();
     gDzEntReadUs.clear();
-    gDzEntBoneUs.clear();
     gDzEntDead.clear();
     { std::lock_guard<std::mutex> lk(gDzCamMx); gDzCamShare = DzCamShare{}; }
     gDzVisualProjection = {};
@@ -4799,6 +4907,7 @@ int main(int argc, char** argv) {
         else if (a == "--map" && i + 1 < argc) { gSettings.dzMap = argv[++i]; gSettings.dzMapAuto = false; }
         else if (a == "--local") gSettings.dma = false;
         else if (a == "--sweep") gWantSweep = true;
+        else if (a == "--pose-trace") gWantPoseTrace = true;
         else if (a == "--monitor" && i + 1 < argc) {
             const char* v = argv[++i];
             if (sscanf_s(v, "%ldx%ld", &wantW, &wantH) != 2) monitor = std::atoi(v);

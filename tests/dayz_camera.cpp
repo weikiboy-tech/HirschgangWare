@@ -21,6 +21,43 @@
 
 using namespace dayz_camera;
 
+void testIndependentPoseSchedule() {
+    using namespace overlay_skeleton;
+    constexpr uint64_t previous = 1000000, interval = 33000;
+    const auto beforeDue = samplesDue(false, true, previous, previous + interval - 1, interval);
+    assert(!beforeDue.position && !beforeDue.pose);
+    const auto poseDue = samplesDue(false, true, previous, previous + interval, interval);
+    assert(poseDue.position && poseDue.pose);
+    // A failed attempt leaves the last accepted timestamp untouched.
+    const auto retry = samplesDue(false, true, previous, previous + interval + 1, interval);
+    assert(retry.position && retry.pose);
+    const auto afterSuccess = samplesDue(true, true, previous + interval, previous + interval + 1, interval);
+    assert(afterSuccess.position && !afterSuccess.pose);
+    assert(!samplesDue(false, false, 0, previous, interval).pose);
+    assert(samplesDue(false, true, 0, previous, interval).pose);
+
+    const PoseSource source{11, 12, 13};
+    assert(source.matches({11, 12, 13}));
+    assert(!source.matches({11, 12, 14}));
+    assert(!source.matches({11, 14, 13}));
+    assert(!source.matches({14, 12, 13}));
+    assert(!PoseSource{}.matches({}));
+    assert(!validPosition({NAN, 1.f, 200.f}));
+
+    const Vec3 root{0, 0, 10};
+    const Vec3 missing{NAN, NAN, NAN};
+    const std::pair<int, int> links[]{{0, 1}, {1, 2}, {2, 3}};
+    std::array joints{Vec3{0, 1.8f, 10}, Vec3{0, 1.6f, 10}, Vec3{0, 1.1f, 10},
+                      validatedJoint({500, 0, 10}, root)};
+    assert(!finite(joints[3]));
+    assert(hasMeasuredLink(joints, links, 3));
+    joints[0] = missing;
+    assert(hasMeasuredLink(joints, links, 3));
+    joints[1] = missing;
+    joints[3] = root;
+    assert(!hasMeasuredLink(joints, links, 3));
+}
+
 void testSkeletonPelvis() {
     Vec3 point{};
     const Vec3 root{0, 0, 10};
@@ -485,6 +522,7 @@ int main() {
     testLeadPreview();
     testTriggerDwell();
     testTriggerDuringPeeks();
+    testIndependentPoseSchedule();
     testSkeletonPelvis();
     testVideoAlignment();
     const VisualProjection lastDraw{1,2,1000000,1.28f,.72f,0,0,1920,1080};

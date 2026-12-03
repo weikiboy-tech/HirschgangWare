@@ -1,12 +1,31 @@
 #pragma once
 #include "dayz_camera.h"
 #include <algorithm>
+#include <array>
+#include <utility>
 
 namespace overlay_skeleton {
 
 inline bool sameSource(uint64_t sampled, uint64_t observed, bool observedRead) {
     return observedRead && sampled && sampled == observed;
 }
+
+struct SampleDue {
+    bool position, pose;
+};
+
+inline SampleDue samplesDue(bool positionDue, bool poseEligible, uint64_t lastAcceptedPose,
+                            uint64_t now, uint64_t poseInterval) {
+    const bool poseDue = poseEligible && !dayz_camera::fresh(lastAcceptedPose, now, poseInterval);
+    return {positionDue || poseDue, poseDue};
+}
+
+struct PoseSource {
+    uint64_t skel = 0, anim = 0, arr = 0;
+    bool matches(const PoseSource& observed) const {
+        return skel && anim && arr && skel == observed.skel && anim == observed.anim && arr == observed.arr;
+    }
+};
 
 inline bool freshPose(uint64_t sampledAt, uint64_t now, uint64_t boneInterval) {
     // The visual cadence is independent of input. Bound temporary read gaps.
@@ -25,6 +44,23 @@ inline LegJoint upperLeg(int pelvis, int spine, int hip) {
 inline float distanceSquared(dayz_camera::Vec3 a, dayz_camera::Vec3 b) {
     const dayz_camera::Vec3 delta{a.x - b.x, a.y - b.y, a.z - b.z};
     return dayz_camera::dot(delta, delta);
+}
+
+inline bool validPosition(dayz_camera::Vec3 point) {
+    return dayz_camera::finite(point) && std::abs(point.x) <= 50000.f && std::abs(point.z) <= 50000.f;
+}
+
+inline dayz_camera::Vec3 validatedJoint(dayz_camera::Vec3 joint, dayz_camera::Vec3 root) {
+    return distanceSquared(joint, root) < 25.f ? joint : dayz_camera::Vec3{NAN, NAN, NAN};
+}
+
+template<size_t JointCount, size_t LinkCount>
+bool hasMeasuredLink(const std::array<dayz_camera::Vec3, JointCount>& joints,
+                     const std::pair<int, int> (&links)[LinkCount], int inferredJoint) {
+    return std::any_of(std::begin(links), std::end(links), [&](const auto& link) {
+        return link.first != inferredJoint && link.second != inferredJoint &&
+            dayz_camera::finite(joints[link.first]) && dayz_camera::finite(joints[link.second]);
+    });
 }
 
 inline bool visibleHip(dayz_camera::Vec3 hip, dayz_camera::Vec3 root, dayz_camera::Vec3 foot,
