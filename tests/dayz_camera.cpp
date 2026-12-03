@@ -3,6 +3,7 @@
 #endif
 #include "../src/dayz_camera.h"
 #include "../src/overlay_motion.h"
+#include "../src/overlay_skeleton.h"
 #include "../src/trigger.h"
 #include "../src/trigger_dwell.h"
 #include "../src/trigger_geometry.h"
@@ -19,6 +20,78 @@
 #include <limits>
 
 using namespace dayz_camera;
+
+void testSkeletonPelvis() {
+    Vec3 point{};
+    const Vec3 root{0, 0, 10};
+    assert(overlay_skeleton::pelvis({-.2f, 1.f, 10.f}, {.2f, 1.f, 10.f}, root, point));
+    assert(point.x == 0 && point.y == 1.f && point.z == 10.f);
+    assert(overlay_skeleton::pelvis({9.f, .25f, -31.f}, {9.f, .25f, -30.5f}, {8.f, 0, -30.5f}, point));
+    assert(point.x == 9.f && point.y == .25f && point.z == -30.75f);
+    assert(!overlay_skeleton::pelvis({NAN, 0, 0}, {.2f, 1.f, 10.f}, root, point));
+    assert(!overlay_skeleton::pelvis(root, {.2f, 1.f, 10.f}, root, point));
+    assert(!overlay_skeleton::pelvis({.2f, 1.f, 10.f}, {.2f, 1.f, 10.f}, root, point));
+    assert(overlay_skeleton::freshPose(100000, 133000, 33000));
+    assert(overlay_skeleton::freshPose(100000, 199000, 33000));
+    assert(!overlay_skeleton::freshPose(100000, 298000, 33000));
+    assert(!overlay_skeleton::freshPose(0, 100000, 33000));
+    assert(!overlay_skeleton::freshPose(100001, 100000, 33000));
+    assert(overlay_skeleton::sameSource(0x10000, 0x10000, true));
+    assert(!overlay_skeleton::sameSource(0x10000, 0x20000, true));
+    assert(!overlay_skeleton::sameSource(0x10000, 0x10000, false));
+    assert(!overlay_skeleton::sameSource(0, 0, true));
+    const overlay_skeleton::LegJoint left{3, 10}, right{3, 13};
+    assert(left.valid() && left.base == 3 && left.thigh == 10);
+    assert(right.valid() && right.base == 3 && right.thigh == 13);
+    const overlay_skeleton::LegJoint noPelvis{-1, 13}, noHip{3, -1};
+    assert(!noPelvis.valid() && !noHip.valid());
+    const auto fromSpine = overlay_skeleton::upperLeg(-1, 2, 13);
+    assert(fromSpine.valid() && fromSpine.base == 2 && fromSpine.thigh == 13);
+    assert(!overlay_skeleton::upperLeg(-1, 2, -1).valid());
+    const Vec3 foot{.18f, .03f, 10.f}, spine{0.f, 1.33f, 10.f};
+    assert(!overlay_skeleton::visibleHip({.03f, .03f, 10.f}, root, foot, spine));
+    assert(!overlay_skeleton::visibleHip(foot, root, foot, spine));
+    assert(overlay_skeleton::visibleHip({.18f, .85f, 10.f}, root, foot, spine));
+    assert(overlay_skeleton::visibleHip({.18f, .25f, 10.f}, root, {.18f, .03f, 10.85f}, {0.f, .3f, 9.5f}));
+    assert(!overlay_skeleton::visibleKnee(foot, foot));
+    assert(overlay_skeleton::visibleKnee({.18f, .43f, 10.f}, foot));
+    const Vec3 leftHip{-.2f, .87f, 10.f}, rightHip{.2f, .87f, 10.f};
+    const Vec3 leftKnee{-.2f, .45f, 10.f}, rightKnee{.2f, .45f, 10.f};
+    const Vec3 leftShoulder{-.28f, 1.44f, 10.f}, rightShoulder{.28f, 1.44f, 10.f};
+    assert(overlay_skeleton::crossedHips(rightHip, leftHip, leftKnee, rightKnee, leftShoulder, rightShoulder));
+    assert(!overlay_skeleton::crossedHips(leftHip, rightHip, rightKnee, leftKnee, leftShoulder, rightShoulder));
+    assert(!overlay_skeleton::crossedHips(rightHip, leftHip, {NAN,0,0}, rightKnee, leftShoulder, rightShoulder));
+    assert(overlay_skeleton::hipOnOtherSide(rightHip, spine, leftKnee, rightKnee, leftShoulder, rightShoulder));
+    assert(!overlay_skeleton::hipOnOtherSide(leftHip, spine, leftKnee, rightKnee, leftShoulder, rightShoulder));
+    // Recorded close standing pose: slot 25 returned the model origin, while
+    // slot 28 was on the right. Slots 29 and 26 align with the measured knees.
+    const Vec3 measuredLeft{-.093f, 1.33f-.141f, 10.f};
+    const Vec3 measuredRight{.110f, 1.33f-.142f, 10.f};
+    const Vec3 misplacedLeft{.107f, 1.33f-.140f, 10.f};
+    assert(!overlay_skeleton::visibleHip(root, root, foot, spine));
+    assert(overlay_skeleton::hipOnOtherSide(misplacedLeft, spine, leftKnee, rightKnee, leftShoulder, rightShoulder));
+    assert(overlay_skeleton::pelvis(measuredLeft, measuredRight, root, point));
+    assert(std::fabs(point.x) < .02f && point.y > leftKnee.y && point.y < spine.y);
+    overlay_skeleton::Bounds bounds;
+    bounds.add(20, 54);
+    assert(bounds.intersects(100, 100)); // A single visible point suffices for a marker.
+    bounds = {};
+    bounds.add(-50, 30);
+    assert(!bounds.intersects(100, 100));
+    bounds.add(140, 50);
+    assert(bounds.intersects(100, 100)); // A partially clipped figure still intersects the image.
+    for (const float distance : {20.f, 166.f}) {
+        for (const float lens : {.78f, .2f}) {
+            const Cam camera{{1,0,0},{0,1,0},{0,0,1},{0,0,0},lens,lens*.5625f};
+            const Vec3 bodyRoot{0, 0, distance};
+            assert(overlay_skeleton::pelvis({-.18f, .87f, distance}, {.18f, .87f, distance}, bodyRoot, point));
+            float hipX=0, hipY=0, footX=0, footY=0;
+            assert(toScreen(camera, point, 1920, 1080, hipX, hipY));
+            assert(toScreen(camera, bodyRoot, 1920, 1080, footX, footY));
+            assert(hipX == footX && hipY < footY);
+        }
+    }
+}
 
 void testVideoAlignment() {
     const RECT full{7,9,1927,1089};
@@ -412,16 +485,21 @@ int main() {
     testLeadPreview();
     testTriggerDwell();
     testTriggerDuringPeeks();
+    testSkeletonPelvis();
     testVideoAlignment();
     const VisualProjection lastDraw{1,2,1000000,1.28f,.72f,0,0,1920,1080};
     auto current=lastDraw;
     assert(!fresh(current.at,1035000,kProjectionMaxAgeUs));
     assert(lastDraw.canHold(current,1035000));
     assert(lastDraw.canHold(current,1105000)); // Observed DMA stalls lasted about 105 ms.
-    assert(!lastDraw.canHold(current,1120000));
+    assert(lastDraw.canHold(current,1120000));
+    assert(!lastDraw.canHold(current,1200000));
     current.at+=1000;
     assert(lastDraw.canHold(current,1105000));
-    assert(!lastDraw.canHold(current,1120000)); // Late samples do not renew the cached drawing.
+    assert(!lastDraw.canHold(current,1200000)); // Late samples do not renew the cached drawing.
+    current=lastDraw; current.at=0;
+    assert(lastDraw.canHold(current,1100000)); // Same source, one invalid pose read.
+    assert(!lastDraw.canHold(current,1200000));
     current.source=3;assert(!lastDraw.canHold(current,1050000));current=lastDraw;
     current.world=3;assert(!lastDraw.canHold(current,1050000));current=lastDraw;
     current.lensX=.2f;assert(!lastDraw.canHold(current,1050000));current=lastDraw;

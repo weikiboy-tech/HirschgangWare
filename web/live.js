@@ -1,6 +1,6 @@
 export const layers = ["players", "infected", "animals", "vehicles", "loot", "events", "corpses", "stashLoot", "highValues"];
 const stashLootKinds = ["backpack", "vehicle-key", "stash"];
-const corpseLifetime = 7 * 60 * 1000;
+const corpseLifetime = 20 * 60 * 1000;
 const eventKinds = ["airdrop", "helicopter-crash", "loot-cluster"];
 const validId = id => typeof id === "string" && /^[a-z0-9_-]{1,48}$/.test(id);
 const validPoint = p => p && Number.isFinite(p.x) && Number.isFinite(p.z) &&

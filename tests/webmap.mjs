@@ -102,23 +102,24 @@ assert.equal(resolveSavedPlayer(remembered,new Map([[secondId,{name:"Freund"}],[
 assert.equal(resolveSavedPlayer(savedPlayer({id:"own",name:"Freund"}),new Map([[secondId,{name:"Freund"}]])),null);
 assert.equal(savedPlayer({id:"invalid",name:"Freund"}),null);
 assert.deepEqual(decoded.layers.events, playerPacket.layers.events);
-const corpse = { x: 7, z: 8, id: "0123456789abcdef-7", ttlMs: 420000 };
+const corpse = { x: 7, z: 8, id: "0123456789abcdef-7", ttlMs: 1_200_000 };
 const deathPacket = {...playerPacket, layers: {corpses: [corpse]}};
 assert.deepEqual(decode(JSON.stringify(deathPacket)).layers.corpses, [corpse]);
-for (const ttlMs of [0, -1, 420001, 1.5]) {
+for (const ttlMs of [0, -1, 1_200_001, 1.5]) {
   assert.equal(decode(JSON.stringify({...deathPacket, layers: {corpses: [{...corpse, ttlMs}]}})), null);
 }
 assert.equal(decode(JSON.stringify({...deathPacket, layers: {corpses: [corpse, corpse]}})), null);
 const corpseView = new CorpseVisibility();
 corpseView.update([corpse], 1000);
-corpseView.update([{...corpse, ttlMs: 419500}], 1610); // Delayed delivery may not extend the clock.
-assert.equal(corpseView.visible(corpse, 420999), true);
-assert.equal(corpseView.visible(corpse, 421000), false);
+corpseView.update([{...corpse, ttlMs: corpse.ttlMs - 500}], 1610); // Delayed delivery may not extend the clock.
+assert.equal(corpseView.visible(corpse, 421_000), true);
+assert.equal(corpseView.visible(corpse, 1_200_999), true);
+assert.equal(corpseView.visible(corpse, 1_201_000), false);
 assert.equal(corpseView.click(corpse.id, 2000), false);
 assert.equal(corpseView.click("0123456789abcdef-8", 2100), false);
 assert.equal(corpseView.click(corpse.id, 2200), false);
 assert.equal(corpseView.click(corpse.id, 2300), true);
-corpseView.update([{...corpse, ttlMs: 418600}], 2400);
+corpseView.update([{...corpse, ttlMs: corpse.ttlMs - 1400}], 2400);
 assert.equal(corpseView.visible(corpse, 2400), false);
 assert.equal(new CorpseVisibility([...corpseView.hidden]).hidden.has(corpse.id), true);
 assert.deepEqual(playerLines(visible.get(firstId), decoded.me), ["Freund  3m", "Rifle"]);

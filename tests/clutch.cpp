@@ -142,11 +142,17 @@ int main() {
     for (bool realOnly : {false,true}) {
         const clutch::Policy p{true,realOnly};
         assert(!p.extras() && p.skeleton(false) && p.skeleton(true));
+        assert(p.positionMarker(false, false) == !realOnly);
+        assert(p.positionMarker(true, false) == !realOnly);
+        assert(!p.positionMarker(true, true));
         for (int kind=0;kind<=4;++kind) for (bool real : {false,true})
             assert(p.entity(kind,real)==(kind==1 && (!realOnly || real)));
     }
     const clutch::Policy normal{};
     assert(normal.extras() && !normal.skeleton(false) && normal.skeleton(true));
+    assert(normal.positionMarker(true, false));
+    assert(!normal.positionMarker(false, false));
+    assert(!normal.positionMarker(true, true));
     for (int kind=0;kind<=4;++kind) assert(normal.entity(kind,false));
     puts("PASS clutch: toggle/hold, startup/reconnect, safe binding, shared input without trigger, INI and render policy");
 }

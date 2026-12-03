@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "../src/webmap_state.h"
 #include "../src/player_identity.h"
 
@@ -67,16 +70,19 @@ std::shared_ptr<const radar_corpse::Markers> corpseScenario() {
     assert(tracker.observe(1, true, {}, 1200));
     tracker.observe(1, true, pos, 1250);
     auto marker = tracker.snapshot();
-    assert(marker && marker->size() == 1 && marker->front().expiresAt == 1200 + kLifetimeMs);
+    constexpr uint64_t twentyMinutesMs = 1'200'000;
+    assert(marker && marker->size() == 1 && marker->front().expiresAt == 1200 + twentyMinutesMs);
     assert(marker->front().pos.x == pos.x && marker->front().pos.z == pos.z);
     tracker.observe(1, true, radar_event::Point{800, 1200}, 1400);
     assert(tracker.snapshot() == marker); // Frozen position and deadline.
     tracker.observe(1, false, {}, 1600); // Respawn at a reused address.
     tracker.observe(1, true, pos, 1700);
     assert(tracker.snapshot()->size() == 2 && tracker.snapshot()->back().id != marker->front().id);
-    tracker.begin(1, 1, 1200 + kLifetimeMs - 1);
+    tracker.begin(1, 1, 1200 + 420'000);
     assert(tracker.snapshot()->size() == 2);
-    tracker.begin(1, 1, 1200 + kLifetimeMs);
+    tracker.begin(1, 1, 1200 + twentyMinutesMs - 1);
+    assert(tracker.snapshot()->size() == 2);
+    tracker.begin(1, 1, 1200 + twentyMinutesMs);
     assert(tracker.snapshot()->size() == 1);
     tracker.begin(1, 2, 1200 + kLifetimeMs + 1);
     assert(!tracker.snapshot());
@@ -107,9 +113,9 @@ int main(int argc, char** argv) {
         assert(resolve({{1,"Friend"},{2,"friend"}}, {{100,1},{200,2}}).empty());
         std::unordered_set<uint32_t> conflicts;
         Names rows;
-        insert(rows, conflicts, 1, "Friend");
-        insert(rows, conflicts, 1, "Opponent");
-        insert(rows, conflicts, 1, "Friend");
+        insert(rows, conflicts, uint32_t{1}, "Friend");
+        insert(rows, conflicts, uint32_t{1}, "Opponent");
+        insert(rows, conflicts, uint32_t{1}, "Friend");
         assert(rows.empty());
         for (const auto* name : {"7", "1234", "A", "M\xc3\xbcller"})
             assert(text(reinterpret_cast<const uint8_t*>(name), std::strlen(name)+1) == name);

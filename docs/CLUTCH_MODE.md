@@ -12,10 +12,11 @@ capture ends trigger capture. This does not disable normal trigger operation.
 
 Clutch is a runtime override of `drawScene`, used by both GPU and GDI. Only
 kind-1 human skeletons reach drawing, in their existing enemy/friend colors.
-The existing real bone links and head rendering are reused. Real Skeletons Only
-also excludes players without projected pelvis and neck joints, instead of
-drawing the existing box-derived stick fallback. A compact distance in metres
-is always drawn below each player skeleton, even if normal Distance is off.
+Clutch uses the existing real bone links and head rendering. When joints are
+temporarily unavailable, the player remains marked by a position dot at the
+projected location. **Real Skeletons Only** hides the dot and distance label
+until real joints are available again. Otherwise a compact distance in metres
+is shown for the dot and for the skeleton, even if normal Distance is off.
 The configured crosshair also remains visible, respecting its existing enable
 switch, shape, size and color. Both modes use the same crosshair drawing code.
 Box, name, held-item,

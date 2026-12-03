@@ -124,5 +124,8 @@ struct Policy {
     bool extras() const { return !clutch; }
     bool entity(int kind, bool realBones) const { return !clutch || (kind==1 && (!realOnly || realBones)); }
     bool skeleton(bool normal) const { return clutch || normal; }
+    bool positionMarker(bool normalSkeleton, bool realBones) const {
+        return !realBones && skeleton(normalSkeleton) && (!clutch || !realOnly);
+    }
 };
 }

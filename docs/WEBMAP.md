@@ -85,6 +85,11 @@ type when the current map is published. Covered markers carry
 The browser's **Ebenen → Fahrzeuge** switch hides or shows both types
 as car icons. Covered vehicles remain available with ordinary Ground Loot off.
 
+**Corpses** shows a skull for 20 minutes from a detected player death.
+Double-click a skull to hide it early in that view. World or session changes
+clear the markers. In the WebRadar, the host enables the layer under
+**Map → Webmap → Corpses**.
+
 Markers come from the client’s world-object and ground-loot snapshots. A
 backpack behind foliage is still a backpack. The reader also recognizes
 `UndergroundStash` and `HiddenStash` objects when the client exposes their

@@ -6,7 +6,7 @@
 
 namespace radar_corpse {
 
-inline constexpr uint64_t kLifetimeMs = 7 * 60 * 1000;
+inline constexpr uint64_t kLifetimeMs = 20 * 60 * 1000;
 inline constexpr uint64_t kObservationGapMs = 3000;
 inline constexpr size_t kMaxMarkers = 128;
 

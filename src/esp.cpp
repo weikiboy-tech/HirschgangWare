@@ -22,6 +22,7 @@
 #include <share.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -40,6 +41,7 @@
 #include "lan_keyboard.h"
 #include "loot.h"
 #include "overlay_motion.h"
+#include "overlay_skeleton.h"
 #include "player_identity.h"
 #include "player_roster.h"
 #include "mapdl.h"
@@ -69,6 +71,7 @@ using dayz_camera::Vec3;
 
 enum DzJoint { DJ_Head, DJ_Neck, DJ_Spine, DJ_Pelvis, DJ_RSh, DJ_REl, DJ_RHand, DJ_LSh, DJ_LEl, DJ_LHand,
                DJ_RHip, DJ_RKnee, DJ_RFoot, DJ_LHip, DJ_LKnee, DJ_LFoot, DJ_Count };
+constexpr size_t kPoseSampleCount = DJ_Count + 2;
 
 struct Ent {
     Vec3 pos, feet;
@@ -81,36 +84,6 @@ struct Skeleton {
     trigger_geometry::Disc head;
 };
 
-struct StickJoint {
-    float nx, ny;
-};
-constexpr StickJoint kStick[] = {
-    {0.50f, 0.00f},
-    {0.50f, 0.18f},
-    {0.30f, 0.20f},
-    {0.27f, 0.38f},
-    {0.25f, 0.56f},
-    {0.70f, 0.20f},
-    {0.73f, 0.38f},
-    {0.75f, 0.56f},
-    {0.50f, 0.54f},
-    {0.41f, 0.56f},
-    {0.42f, 0.78f},
-    {0.43f, 0.98f},
-    {0.42f, 1.00f},
-    {0.59f, 0.56f},
-    {0.58f, 0.78f},
-    {0.57f, 0.98f},
-    {0.58f, 1.00f},
-};
-constexpr std::pair<int, int> kStickBones[] = {
-    {0, 1}, {1, 8},
-    {1, 2}, {2, 3}, {3, 4},
-    {1, 5}, {5, 6}, {6, 7},
-    {8, 9}, {9, 10}, {10, 11}, {11, 12},
-    {8, 13}, {13, 14}, {14, 15}, {15, 16},
-};
-
 struct Box {
     float x, y, w, h;
     Ent e;
@@ -121,6 +94,7 @@ struct Box {
     int kind = 0;
     uint64_t id = 0;
     int health = player_health::unknown;
+    bool positionOnly = false;
 };
 
 std::unique_ptr<Process> gProc;
@@ -169,7 +143,9 @@ std::unordered_map<uint64_t, int> gDzLootCat;
 std::unordered_map<uint64_t, std::string> gDzEntHeld, gDzItemName;
 ULONGLONG gDzHeldTick = 0;
 std::unordered_map<uint32_t, std::string> gDzRoster;
+bool gDzUseIdentityRoster = false;
 std::shared_ptr<const std::vector<std::string>> gDzOnline;
+player_roster::ClientLocation gDzRosterClient;
 std::unordered_map<uint64_t, uint32_t> gDzEntNetId;
 ULONGLONG gDzRosterTick = 0;
 std::string gDzServer;
@@ -187,10 +163,10 @@ std::string gDzMeNameDraw;
 std::string gDzMeHeldDraw;
 std::shared_ptr<const std::vector<std::string>> gDzOnlineDraw;
 struct DzBoneChain {
-    uint64_t anim = 0, arr = 0;
+    uint64_t skel = 0, anim = 0, arr = 0;
 };
 std::unordered_map<uint64_t, DzBoneChain> gDzEntChain;
-std::unordered_map<uint64_t, std::array<Vec3, DJ_Count>> gDzEntJointOfs;
+std::unordered_map<uint64_t, std::array<Vec3, kPoseSampleCount>> gDzEntJointOfs;
 std::unordered_map<uint64_t, uint64_t> gDzEntReadUs, gDzEntBoneUs;
 std::unordered_map<uint64_t, uint64_t> gDzEntJointUs;
 std::unordered_map<uint64_t, bool> gDzEntDead;
@@ -228,6 +204,7 @@ struct DzSnap {
         bool hasBones = false;
         uint64_t jointsUs = 0;
         Vec3 joints[DJ_Count];
+        std::array<Vec3, 2> overlayHips{};
     };
     std::vector<E> ents;
     std::shared_ptr<const std::vector<DzLootItem>> loot;
@@ -237,10 +214,13 @@ struct DzSnap {
     uint64_t corpseMapRevision = 0;
     std::shared_ptr<const std::vector<std::string>> online;
     size_t slots = 0, targets = 0, lootSlots = 0;
+    bool missingEntityTable = false;
     int dead = 0;
 #ifndef HIRSCHGANGWARE_NO_DIAG
     std::vector<Vec3> dbgBones;
     int dbgKind = 0;
+    uint64_t dbgEntity = 0;
+    std::optional<std::array<float, 12>> dbgTransform;
 #endif
 };
 std::mutex gDzSnapMx;
@@ -556,10 +536,12 @@ constexpr uint32_t kHeldA = 0x5D8;
 constexpr uint32_t kHeldB = 0x190;
 constexpr ULONGLONG kHeldMs = 500;
 constexpr uint32_t kNetClient = 0x4A8F700;
+// The measured November build exposes the roster through a separate client.
+constexpr uint32_t kRosterClientNov30 = 0x4A8F750;
+constexpr uint32_t kRosterEntityIdNov30 = 0x664;
 constexpr uint32_t kNcRoster = 0x18;
 constexpr uint32_t kIdName = 0xF8;
 constexpr uint32_t kIdNetId = 0x30, kEntNetId = 0x684;
-constexpr int kMaxRoster = 256;
 constexpr ULONGLONG kRosterMs = 500;
 constexpr uint32_t kLocalLink = 0x29B0, kLocalDeref = 0x8, kLocalAdj = 0xA8;
 constexpr uint32_t kFlags = 0x150;
@@ -580,12 +562,14 @@ constexpr int kMaxBones = 150;
 
 constexpr int kBoneInfected[DJ_Count] = {64, 29, 26, 0, 31, 35, 39, 65, 69, 73, 13, 16, 18, 19, 22, 24};
 constexpr int kBonePlayer[DJ_Count] = {90, 52, 48, 0, 57, 61, 63, 127, 131, 133, 25, 35, 38, 28, 42, 45};
+// Measured standing pose, left then right in the overlay coordinate frame.
+constexpr std::array<int, 2> kPlayerOverlayHipsNov30{29, 26};
 constexpr std::pair<int, int> kDzSkelBones[] = {
     {DJ_Head, DJ_Neck},   {DJ_Neck, DJ_Spine},  {DJ_Spine, DJ_Pelvis},
     {DJ_Neck, DJ_RSh},    {DJ_RSh, DJ_REl},     {DJ_REl, DJ_RHand},
     {DJ_Neck, DJ_LSh},    {DJ_LSh, DJ_LEl},     {DJ_LEl, DJ_LHand},
-    {DJ_Pelvis, DJ_RHip}, {DJ_RHip, DJ_RKnee},  {DJ_RKnee, DJ_RFoot},
-    {DJ_Pelvis, DJ_LHip}, {DJ_LHip, DJ_LKnee},  {DJ_LKnee, DJ_LFoot},
+    {DJ_RHip, DJ_RKnee},  {DJ_RKnee, DJ_RFoot},
+    {DJ_LHip, DJ_LKnee},  {DJ_LKnee, DJ_LFoot},
 };
 constexpr float kNearM = 50.f;
 constexpr float kMidM = 150.f;
@@ -932,7 +916,7 @@ Vec3 boneToWorld(const float tf[12], const Vec3& l) {
             tf[11] + l.x * tf[2] + l.y * tf[5] + l.z * tf[8]};
 }
 
-bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Process::ReadReq* rq) {
+bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Process::ReadReq* rq, size_t count) {
     std::array<Vec3, DJ_Count> j;
     bool any = false;
     for (int b = 0; b < DJ_Count; ++b) {
@@ -943,10 +927,21 @@ bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Proc
         any = true;
     }
     if (!any) return false;
-    std::array<Vec3, DJ_Count> ofs;
+    std::array<Vec3, kPoseSampleCount> ofs;
     for (int b = 0; b < DJ_Count; ++b) {
         e.joints[b] = j[b];
         ofs[b] = {j[b].x - tf[9], j[b].y - tf[10], j[b].z - tf[11]};
+    }
+    const Vec3 root{tf[9], tf[10], tf[11]};
+    for (size_t side = 0; side < e.overlayHips.size(); ++side) {
+        const size_t sample = DJ_Count + side;
+        Vec3 point{NAN, NAN, NAN};
+        if (sample < count && rq[sample].ok) {
+            const Vec3 p = boneToWorld(tf, local[sample]);
+            if (overlay_skeleton::distanceSquared(p, root) < 25.f) point = p;
+        }
+        e.overlayHips[side] = point;
+        ofs[sample] = dz::vsub(point, root);
     }
     e.hasBones = true;
     e.jointsUs = qpcUs();
@@ -955,12 +950,31 @@ bool placeJoints(DzSnap::E& e, const float tf[12], const Vec3* local, const Proc
     return true;
 }
 
+size_t queueJointReads(std::vector<Process::ReadReq>& reqs, uint64_t arr, int kind,
+                       std::array<Vec3, kPoseSampleCount>& positions) {
+    const int* model = kind == 1 ? dz::kBonePlayer : dz::kBoneInfected;
+    const auto queue = [&](int bone, size_t slot) {
+        reqs.push_back({uintptr_t(arr + dz::kBoneTrans + uint32_t(bone) * dz::kBoneStride), &positions[slot], 12});
+    };
+    for (int i = 0; i < DJ_Count; ++i) queue(model[i], size_t(i));
+    if (kind != 1 || !gDzUseIdentityRoster) return DJ_Count;
+    for (size_t side = 0; side < dz::kPlayerOverlayHipsNov30.size(); ++side) queue(dz::kPlayerOverlayHipsNov30[side], DJ_Count + side);
+    return kPoseSampleCount;
+}
+
+void clearJointPose(uint64_t entity) {
+    gDzEntJointUs.erase(entity);
+    gDzEntJointOfs.erase(entity);
+    gDzEntBoneUs.erase(entity);
+}
+
 struct BoneJob {
     uint64_t ent;
     int kind;
     size_t entIdx;
+    size_t first = 0, count = 0;
     float tf[12] = {};
-    uint64_t skel = 0, anim = 0, arr = 0;
+    uint64_t skel = 0, anim = 0, arr = 0, arrNow = 0;
 };
 
 void readBonesBatch(std::vector<BoneJob>& jobs, DzSnap& out) {
@@ -979,19 +993,20 @@ void readBonesBatch(std::vector<BoneJob>& jobs, DzSnap& out) {
     gProc->readMany(reqs);
 
     reqs.clear();
-    std::vector<std::array<Vec3, DJ_Count>> locals(jobs.size());
+    std::vector<std::array<Vec3, kPoseSampleCount>> locals(jobs.size());
     for (size_t k = 0; k < jobs.size(); ++k) {
-        const int* tbl = (jobs[k].kind == 1) ? dz::kBonePlayer : dz::kBoneInfected;
         const uint64_t arr = dz::heapPtr(jobs[k].arr) ? jobs[k].arr : 0;
-        for (int b = 0; b < DJ_Count; ++b)
-            reqs.push_back({uintptr_t(arr + dz::kBoneTrans + uint32_t(tbl[b]) * dz::kBoneStride), &locals[k][b], 12});
+        jobs[k].first = reqs.size();
+        jobs[k].count = queueJointReads(reqs, arr, jobs[k].kind, locals[k]);
+        reqs.push_back({uintptr_t((dz::heapPtr(jobs[k].anim) ? jobs[k].anim : 0) + dz::kMatrixArray), &jobs[k].arrNow, 8});
     }
     gProc->readMany(reqs);
 
     for (size_t k = 0; k < jobs.size(); ++k) {
-        if (!dz::heapPtr(jobs[k].arr)) continue;
-        if (placeJoints(out.ents[jobs[k].entIdx], jobs[k].tf, locals[k].data(), &reqs[k * DJ_Count]))
-            gDzEntChain[jobs[k].ent] = {jobs[k].anim, jobs[k].arr};
+        const size_t first = jobs[k].first;
+        if (!overlay_skeleton::sameSource(jobs[k].arr, jobs[k].arrNow, reqs[first + jobs[k].count].ok)) continue;
+        if (placeJoints(out.ents[jobs[k].entIdx], jobs[k].tf, locals[k].data(), &reqs[first], jobs[k].count))
+            gDzEntChain[jobs[k].ent] = {jobs[k].skel, jobs[k].anim, jobs[k].arr};
     }
 }
 
@@ -1109,34 +1124,12 @@ void dzResolveRvas(bool force) {
         }
     }
 
-    // NetClient: keep what we have, else the constant, else a small sweep
-    bool nOk = dzNcOk(base, gDzNcRva, &gDzNcPtrOff, &nStrong);
-    if (!nOk) nOk = dzNcOk(base, dz::kNetClient, &gDzNcPtrOff, &nStrong);
-    if (nOk && nStrong) gDzNcRva = dz::kNetClient;
-    if (!nOk) {
-        const uint32_t probes[3] = {dz::kNetClient, uint32_t(dz::kNetClient - 0x1230), uint32_t(dz::kNetClient + 0x1230)};
-        for (const uint32_t rva : probes) {  // once: what is actually there
-            uint64_t p = 0, c8 = 0, s38 = 0;
-            if (gProc->read(base + rva, &p, 8) && dz::heapPtr(p)) {
-                gProc->read(p + 8, &c8, 8);
-                gProc->read((dz::heapPtr(c8) ? c8 : p) + dz::kNcWorldName, &s38, 8);
-            }
-            logLine("[*] nc-probe 0x%X: ptr=0x%llX next=0x%llX name=0x%llX", rva, (unsigned long long)p, (unsigned long long)c8,
-                    (unsigned long long)s38);
-        }
-        for (int off = -0x4000; off <= 0x4000 && !nOk; off += 8) {
-            const uint32_t rva = uint32_t(int32_t(dz::kNetClient) + off);
-            bool s = false;
-            if (!dzNcOk(base, rva, &gDzNcPtrOff, &s)) continue;
-            if (s) {
-                gDzNcRva = rva;
-                nOk = true;
-            } else if (!gDzNcRva) {
-                gDzNcRva = rva;  // remember the first plausible one
-                nStrong = false;
-                nOk = true;
-            }
-        }
+    const auto client = player_roster::locateClient(dz::kNetClient, gDzNcRva,
+        [&](uint32_t rva, uint32_t* member, bool* strong) { return dzNcOk(base, rva, member, strong); });
+    if (client.rva) {
+        gDzNcRva = client.rva;
+        gDzNcPtrOff = client.member;
+        nStrong = client.strong;
     }
 
     logLine("[*] rva-resolve: World=0x%X (%s) NetClient=0x%X ptrOff=0x%X (%s) in %llu ms", gDzWorldRva, wStrong ? "in-game" : "weak",
@@ -1164,12 +1157,18 @@ void scanDayz(DzSnap& out, const char*& stage) {
             namesWorld = world;
             gDzMeName.clear();
             gDzRoster.clear();
+            gDzRosterClient = {};
             gDzRosterTick = 0;
             gDzEntName.clear();
             gDzWebTrackIds.clear();
             gDzWebTrackNetIds.clear();
             gDzOnline.reset();
             gDzEntNetId.clear();
+            gDzEntKind.clear();
+            gDzEntChain.clear();
+            gDzEntJointOfs.clear();
+            gDzEntJointUs.clear();
+            gDzEntBoneUs.clear();
             gDzServerTick = 0;
         }
         gDzWorld = world;
@@ -1192,6 +1191,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
     gProc->readMany(reqs);
     // Camera availability is independent of the world-space scan and radar.
     if (reqs[0].ok && dz::heapPtr(cam)) out.cam = cam;
+    out.missingEntityTable = !reqs[1].ok || !reqs[2].ok;
 
     std::vector<uint64_t> slots;
     std::vector<std::pair<size_t, size_t>> spans;
@@ -1212,6 +1212,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
     }
     if (dz::heapPtr(link)) reqs.push_back({uintptr_t(link + dz::kLocalDeref), &localInner, 8});
     if (!reqs.empty()) gProc->readMany(reqs);
+    for (size_t i = 0; i < ti; ++i) out.missingEntityTable |= !reqs[i].ok;
     const uint64_t local = dz::heapPtr(localInner) ? localInner - dz::kLocalAdj : 0;
 
     std::vector<uint64_t> ents;
@@ -1230,11 +1231,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
         }
     }
 
-    if (now - gDzFlushTick >= dz::kKindFlushMs) {
-        gDzEntKind.clear();
-        gDzEntChain.clear();
-        gDzFlushTick = now;
-    }
+    const bool refreshKinds = now - gDzFlushTick >= dz::kKindFlushMs;
+    if (refreshKinds) gDzFlushTick = now;
     const bool posSweep = now - gDzPosSweepTick >= 10000;
     if (posSweep) {
         gDzEntName.clear();
@@ -1243,7 +1241,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
 
     std::vector<uint64_t> unknown;
     for (uint64_t e : ents)
-        if (e != local && gDzEntKind.find(e) == gDzEntKind.end()) unknown.push_back(e);
+        if (e != local && (refreshKinds || gDzEntKind.find(e) == gDzEntKind.end())) unknown.push_back(e);
     if (!unknown.empty()) {
         std::vector<uint64_t> vts(unknown.size(), 0);
         reqs.clear();
@@ -1270,6 +1268,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
     }
     out.targets = targets.size();
     if (posSweep) {
+        for (auto it = gDzEntKind.begin(); it != gDzEntKind.end();)
+            it = uniqueEntities.count(it->first) ? std::next(it) : gDzEntKind.erase(it);
         std::unordered_set<uint64_t> live;
         for (const Target& t : targets) live.insert(t.ptr);
         const auto prune = [&live](auto& m) {
@@ -1283,6 +1283,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
         prune(gDzWebTrackIds);
         prune(gDzWebTrackNetIds);
         prune(gDzEntJointOfs);
+        prune(gDzEntChain);
         prune(gDzEntJointUs);
         prune(gDzEntReadUs);
         prune(gDzEntBoneUs);
@@ -1303,7 +1304,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
             logLine("[*] forced discover sweep queued (--sweep)");
             tel::requestDiscover(std::string());
         }
-        if (armedWorld != gDzWorld && remotePlayers > 0 && nowArm - seenAt >= kArmDelayMs && gDzRoster.empty()) {
+        if (!gDzUseIdentityRoster && armedWorld != gDzWorld && remotePlayers > 0 &&
+            nowArm - seenAt >= kArmDelayMs && gDzRoster.empty()) {
             tel::requestDiscover(kQuickSweep);
             armedWorld = gDzWorld;
             logLine("[*] name discovery: %zu remote survivor(s) in range, own name %s - auto sweep queued", remotePlayers,
@@ -1330,7 +1332,9 @@ void scanDayz(DzSnap& out, const char*& stage) {
     std::vector<std::array<float, 12>> tfs(targets.size());
     std::vector<char> tfOk(targets.size(), 0);
     std::vector<size_t> flagReq(targets.size(), SIZE_MAX);
-    std::vector<size_t> posTarget, posReq;
+    struct PositionRead { size_t req; uint64_t visualState; };
+    std::vector<size_t> posTarget;
+    std::vector<PositionRead> posRead;
     reqs.clear();
     size_t notDue = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
@@ -1355,7 +1359,7 @@ void scanDayz(DzSnap& out, const char*& stage) {
         reqs.push_back({uintptr_t(ptr + dz::kFlags), flags[i].data(), 16});
         if (!haveVs) continue;
         posTarget.push_back(i);
-        posReq.push_back(reqs.size());
+        posRead.push_back({reqs.size(), vit->second});
         reqs.push_back({uintptr_t(vit->second + dz::kVsTransform), tfs[i].data(), 48});
     }
 
@@ -1365,9 +1369,9 @@ void scanDayz(DzSnap& out, const char*& stage) {
     const bool wantBones = overlayBones || triggerBoneRange > 0 || assistBoneRange > 0;
     const float boneRange = float(overlayBones ? gSettings.dzRange : std::min(gSettings.dzRange, std::max(triggerBoneRange,assistBoneRange)));
     struct BoneRead {
-        size_t ti, req;
-        uint64_t arr, arrNow = 0;
-        std::array<Vec3, DJ_Count> local;
+        size_t ti, req, count;
+        DzBoneChain source, current;
+        std::array<Vec3, kPoseSampleCount> local;
     };
     std::vector<BoneRead> boneReads;
     boneReads.reserve(posTarget.size());
@@ -1394,19 +1398,29 @@ void scanDayz(DzSnap& out, const char*& stage) {
             BoneRead& br = boneReads.emplace_back();
             br.ti = i;
             br.req = reqs.size();
-            br.arr = cit->second.arr;
-            const int* tbl = (targets[i].kind == 1) ? dz::kBonePlayer : dz::kBoneInfected;
-            for (int b = 0; b < DJ_Count; ++b)
-                reqs.push_back({uintptr_t(br.arr + dz::kBoneTrans + uint32_t(tbl[b]) * dz::kBoneStride), &br.local[b], 12});
-            reqs.push_back({uintptr_t(cit->second.anim + dz::kMatrixArray), &br.arrNow, 8});
+            br.source = cit->second;
+            br.count = queueJointReads(reqs, br.source.arr, targets[i].kind, br.local);
+            reqs.push_back({uintptr_t(targets[i].ptr + (targets[i].kind == 1 ? dz::kSkelPlayer : dz::kSkelInfected)), &br.current.skel, 8});
+            reqs.push_back({uintptr_t(br.source.skel + dz::kAnimClass), &br.current.anim, 8});
+            reqs.push_back({uintptr_t(br.source.anim + dz::kMatrixArray), &br.current.arr, 8});
         }
     }
     if (!reqs.empty()) gProc->readMany(reqs);
     const uint64_t posNowUs = qpcUs();
     for (size_t k = 0; k < posTarget.size(); ++k) {
-        if (!reqs[posReq[k]].ok) continue;
-        const uint64_t ptr = targets[posTarget[k]].ptr;
-        tfOk[posTarget[k]] = 1;
+        const size_t i = posTarget[k];
+        const uint64_t ptr = targets[i].ptr;
+        if (!reqs[flagReq[i]].ok) continue;
+        uint64_t currentVs = 0;
+        std::memcpy(&currentVs, &flags[i][dz::kVisualState - dz::kFlags], sizeof currentVs);
+        if (!overlay_skeleton::sameSource(posRead[k].visualState, currentVs, true)) {
+            clearJointPose(ptr);
+            gDzEntChain.erase(ptr);
+            if (!dz::heapPtr(currentVs)) gDzEntVs.erase(ptr);
+            continue;
+        }
+        if (!reqs[posRead[k].req].ok) continue;
+        tfOk[i] = 1;
         gDzEntReadUs[ptr] = posNowUs;
         const std::array<float, 12>& tf = tfs[posTarget[k]];
         gDzEntFwd[ptr] = {tf[6], tf[8]};
@@ -1515,13 +1529,17 @@ void scanDayz(DzSnap& out, const char*& stage) {
 
     for (BoneRead& br : boneReads) {
         const uint64_t ptr = targets[br.ti].ptr;
-        if (reqs[br.req + DJ_Count].ok && br.arrNow != br.arr) {
-            if (dz::heapPtr(br.arrNow)) gDzEntChain[ptr].arr = br.arrNow;
-            else gDzEntChain.erase(ptr);
+        if (entOf[br.ti] == SIZE_MAX || !tfOk[br.ti]) continue;
+        const size_t check = br.req + br.count;
+        if (!reqs[check].ok || !reqs[check+1].ok || !reqs[check+2].ok) continue;
+        if (!overlay_skeleton::sameSource(br.source.skel, br.current.skel, true) ||
+            !overlay_skeleton::sameSource(br.source.anim, br.current.anim, true) ||
+            !overlay_skeleton::sameSource(br.source.arr, br.current.arr, true)) {
+            clearJointPose(ptr);
+            gDzEntChain.erase(ptr);
             continue;
         }
-        if (entOf[br.ti] == SIZE_MAX || !tfOk[br.ti]) continue;
-        if (!placeJoints(out.ents[entOf[br.ti]], tfs[br.ti].data(), br.local.data(), &reqs[br.req]))
+        if (!placeJoints(out.ents[entOf[br.ti]], tfs[br.ti].data(), br.local.data(), &reqs[br.req], br.count))
             gDzEntChain.erase(ptr);
     }
     std::vector<BoneJob> boneJobs;
@@ -1545,6 +1563,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
             if (std::sqrt(dx * dx + dy * dy + dz2 * dz2) > boneRange) continue;
             for (int b = 0; b < DJ_Count; ++b)
                 e.joints[b] = {e.feet.x + oit->second[b].x, e.feet.y + oit->second[b].y, e.feet.z + oit->second[b].z};
+            for (size_t side = 0; side < e.overlayHips.size(); ++side)
+                e.overlayHips[side] = dz::vadd(e.feet, oit->second[DJ_Count + side]);
             e.hasBones = true;
             const auto stamp = gDzEntJointUs.find(e.ptr);
             if (stamp != gDzEntJointUs.end()) e.jointsUs = stamp->second;
@@ -1569,6 +1589,8 @@ void scanDayz(DzSnap& out, const char*& stage) {
             if (vit != gDzEntVs.end() && dz::heapPtr(vit->second)) {
                 readBonesWorld(targets[bi].ptr, targets[bi].kind, vit->second, out.dbgBones);
                 out.dbgKind = targets[bi].kind;
+                out.dbgEntity = targets[bi].ptr;
+                if (tfOk[bi]) out.dbgTransform = tfs[bi];
             }
         }
     }
@@ -1612,87 +1634,6 @@ void scanDayz(DzSnap& out, const char*& stage) {
         }
     }
 
-    if (now - gDzRosterTick >= dz::kRosterMs) {
-        gDzRosterTick = now;
-        std::unordered_map<uint32_t, std::string> fresh;
-        bool rosterRead = false;
-        uint64_t nc = 0, arr = 0;
-        if (gProc->read(uintptr_t(base + gDzNcRva), nc) && dz::heapPtr(nc) &&
-            (!gDzNcPtrOff || (gProc->read(uintptr_t(nc + gDzNcPtrOff), nc) && dz::heapPtr(nc))) &&
-            gProc->read(uintptr_t(nc + dz::kNcRoster), arr) &&
-            dz::heapPtr(arr)) {
-            int32_t cnt = 0;
-            gProc->read(uintptr_t(nc + dz::kNcRoster + 8), cnt);
-            if (cnt <= 0 || cnt > dz::kMaxRoster) cnt = dz::kMaxRoster;
-            std::vector<uint64_t> ids(size_t(cnt), 0);
-            if (gProc->read(uintptr_t(arr), ids.data(), ids.size() * 8)) {
-                std::vector<uint64_t> live;
-                for (uint64_t id : ids)
-                    if (dz::heapPtr(id)) live.push_back(id);
-                std::vector<uint32_t> nid(live.size(), 0);
-                std::vector<uint64_t> str(live.size(), 0);
-                reqs.clear();
-                for (size_t k = 0; k < live.size(); ++k) {
-                    reqs.push_back({uintptr_t(live[k] + dz::kIdNetId), &nid[k], 4});
-                    reqs.push_back({uintptr_t(live[k] + dz::kIdName), &str[k], 8});
-                }
-                gProc->readMany(reqs);
-                std::vector<uint8_t> nb(live.size() * kPName, 0);
-                reqs.clear();
-                for (size_t k = 0; k < live.size(); ++k)
-                    reqs.push_back({uintptr_t(dz::heapPtr(str[k]) ? str[k] + dz::kNameText : 0), &nb[k * kPName], kPName});
-                gProc->readMany(reqs);
-#ifndef HIRSCHGANGWARE_NO_DIAG
-                size_t anon = SIZE_MAX;
-#endif
-                for (size_t k = 0; k < live.size(); ++k) {
-                    const std::string nm = reqs[k].ok ? cleanName(&nb[k * kPName], kPName) : std::string();
-                    if (!nm.empty() && nid[k]) fresh[nid[k]] = nm;
-#ifndef HIRSCHGANGWARE_NO_DIAG
-                    if (anon == SIZE_MAX && nm.rfind("Survivor", 0) == 0) anon = k;
-#endif
-                }
-                rosterRead = true;
-#ifndef HIRSCHGANGWARE_NO_DIAG
-                static uint64_t probedWorld = 0;
-                if (probedWorld != world && !fresh.empty()) {
-                    probedWorld = world;
-                    std::string all;
-                    int anonCount = 0;
-                    for (const auto& kv : fresh) {
-                        anonCount += kv.second.rfind("Survivor", 0) == 0;
-                        if (all.size() < 1800) all += (all.empty() ? "" : ", ") + kv.second;
-                    }
-                    logLine("[log] roster names (%zu, %d \"Survivor\"): %s", fresh.size(), anonCount, all.c_str());
-                    if (anon != SIZE_MAX) {
-                        constexpr uint32_t kIdBytes = 0x180;
-                        std::vector<uint64_t> slot(kIdBytes / 8, 0);
-                        gProc->read(uintptr_t(live[anon]), slot.data(), kIdBytes);
-                        std::vector<uint8_t> tb(slot.size() * kPName, 0);
-                        reqs.clear();
-                        for (size_t s = 0; s < slot.size(); ++s)
-                            reqs.push_back({uintptr_t(dz::heapPtr(slot[s]) ? slot[s] + dz::kNameText : 0), &tb[s * kPName], kPName});
-                        gProc->readMany(reqs);
-                        std::string fields;
-                        for (size_t s = 0; s < slot.size(); ++s) {
-                            const std::string t = reqs[s].ok ? cleanName(&tb[s * kPName], kPName) : std::string();
-                            if (!t.empty()) fields += "  +0x" + [](size_t v) { char b[8]; std::snprintf(b, sizeof b, "%zX", v); return std::string(b); }(s * 8) + "=\"" + t + "\"";
-                        }
-                        logLine("[log] roster probe: identity %llX (net id %u) text fields:%s", (unsigned long long)live[anon], nid[anon],
-                                fields.empty() ? " none" : fields.c_str());
-                    }
-                }
-#endif
-            }
-        }
-        if (rosterRead) {
-            gDzRoster = std::move(fresh);
-            auto names = std::make_shared<std::vector<std::string>>();
-            for (const auto& kv : gDzRoster) names->push_back(kv.second);
-            std::sort(names->begin(), names->end(), [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) < 0; });
-            if (!gDzOnline || *gDzOnline != *names) gDzOnline = std::move(names);
-        }
-    }
     std::unordered_map<uint64_t, std::string> resolvedNames;
     {
         std::vector<size_t> needId;
@@ -1709,7 +1650,62 @@ void scanDayz(DzSnap& out, const char*& stage) {
         }
         uint32_t myId = 0;
         if (local && gProc->read(uintptr_t(local + dz::kEntNetId), myId) && myId) currentIds[local] = myId;
-        resolvedNames = player_identity::resolve(gDzRoster, currentIds);
+        player_roster::EntityIds profileIds;
+        if (gDzUseIdentityRoster) {
+            // The patched entity field belongs to a different identifier.
+            // Match the scoreboard with the five live-verified roster IDs.
+            std::vector<uint64_t> players;
+            players.reserve(needId.size() + (local != 0));
+            for (const size_t i : needId) players.push_back(out.ents[i].ptr);
+            if (local) players.push_back(local);
+            std::vector<uint32_t> ids(players.size(), 0);
+            reqs.clear();
+            for (size_t i = 0; i < players.size(); ++i)
+                reqs.push_back({uintptr_t(players[i] + dz::kRosterEntityIdNov30), &ids[i], sizeof ids[i]});
+            gProc->readMany(reqs);
+            for (size_t i = 0; i < players.size(); ++i)
+                if (reqs[i].ok && ids[i]) profileIds.emplace(players[i], ids[i]);
+        }
+        const auto& rosterIds = gDzUseIdentityRoster ? profileIds : currentIds;
+        if (now - gDzRosterTick >= dz::kRosterMs) {
+            gDzRosterTick = now;
+            const player_roster::ClientLocation profileSource{gDzUseIdentityRoster ? dz::kRosterClientNov30 : 0, 0};
+            const std::array<player_roster::ClientLocation, 5> candidates{{profileSource,
+                {dz::kNetClient, 0}, {dz::kNetClient, 8}, {gDzNcRva, 0}, {gDzNcRva, 8}
+            }};
+            const auto preferred = gDzRosterClient.rva ? gDzRosterClient : profileSource;
+            auto selected = player_roster::findMatched(candidates, preferred, rosterIds,
+                [&](player_roster::ClientLocation source) {
+                    return player_roster::readWithClient(*gProc, [&](uint64_t& nc) {
+                        return gProc->read(uintptr_t(base + source.rva), nc) && dz::heapPtr(nc) &&
+                            (!source.member || (gProc->read(uintptr_t(nc + source.member), nc) && dz::heapPtr(nc)));
+                    }, {dz::kNcRoster, dz::kIdNetId, dz::kIdName, dz::kNameText, player_roster::kMaxEntries}, dz::heapPtr);
+                });
+            gDzRosterClient = selected.matches ? selected.source : player_roster::ClientLocation{};
+            gDzRoster = selected.matches ? std::move(selected.roster.names) : player_identity::Names{};
+            auto names = std::make_shared<std::vector<std::string>>();
+            for (const auto& entry : gDzRoster) names->push_back(entry.second);
+            std::sort(names->begin(), names->end(), [](const std::string& a, const std::string& b) {
+                return _stricmp(a.c_str(), b.c_str()) < 0;
+            });
+            if (!gDzOnline || *gDzOnline != *names) gDzOnline = std::move(names);
+#ifndef HIRSCHGANGWARE_NO_DIAG
+            static ULONGLONG lastStatusAt = 0;
+            static const char* lastStatus = nullptr;
+            const auto& result = selected.roster;
+            if (result.status != lastStatus || now - lastStatusAt >= 10000) {
+                const char* source = !gDzRosterClient.rva ? "none" :
+                    gDzRosterClient.rva == profileSource.rva && gDzRosterClient.member == profileSource.member
+                        ? "profile" : "network client";
+                logLine("[names] %s; source=%s entries=%d stable=%u refs=%zu matches=%zu conflicts=%u",
+                        result.status, source, result.count, result.stable, rosterIds.size(),
+                        selected.matches, result.conflicts);
+                lastStatus = result.status;
+                lastStatusAt = now;
+            }
+#endif
+        }
+        resolvedNames = player_identity::resolve(gDzRoster, rosterIds);
         for (DzSnap::E& e : out.ents) {
             if (e.kind != 1) continue;
             const auto current = currentIds.find(e.ptr);
@@ -1732,12 +1728,12 @@ void scanDayz(DzSnap& out, const char*& stage) {
             for (const DzSnap::E& e : out.ents) {
                 if (e.kind != 1) continue;
                 ++survivors;
-                const auto idIt = gDzEntNetId.find(e.ptr);
-                if (idIt == gDzEntNetId.end() || e.name.empty()) continue;
+                if (e.name.empty()) continue;
                 ++named;
                 if (sample.size() < 160) sample += (sample.empty() ? "" : ", ") + e.name;
             }
-            logLine("[log] roster: %zu players on the server; %d of %d survivors named: %s", gDzRoster.size(), named, survivors,
+            logLine("[log] roster: %zu players on the server; %d of %d survivors named: %s",
+                    gDzRoster.size(), named, survivors,
                     sample.c_str());
         }
 #endif
@@ -2371,7 +2367,12 @@ void dzCamLoop() {
             prevChangeUs = 0;
             omega = vel = Vec3{};
             std::lock_guard<std::mutex> lk(gDzCamMx);
-            gDzCamShare = DzCamShare{};
+            if (!newWorld && result == DzCameraRead::InvalidPose &&
+                gDzCamShare.world == world && gDzCamShare.source == camera) {
+                gDzCamShare.tUs = 0;
+            } else {
+                gDzCamShare = DzCamShare{};
+            }
         }
         if (ok && (me.x != 0 || me.z != 0)) {
             const float dx = c.pos.x - me.x, dy = c.pos.y - me.y, dz2 = c.pos.z - me.z;
@@ -2532,8 +2533,13 @@ void projectDzTrigger(const DzSnap& snap, const dz::Cam& camera, const Vec3& me,
     trigger::removeFriends(gDzTriggerRegions);
 }
 
-void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
+struct DrawCounts {
+    size_t invalidPosition = 0, outOfRange = 0, offscreen = 0, projectedMarkers = 0, rejectedLegPoints = 0;
+};
+
+DrawCounts projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
     gBoxes.clear();
+    DrawCounts counts;
     const float range = float(gSettings.dzRange);
     const float w = float(gView.right - gView.left), h = float(gView.bottom - gView.top);
     const uint64_t nowUs = qpcUs();
@@ -2556,27 +2562,29 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
             feet.y += lead.y;
             feet.z += lead.z;
         }
-        if (!std::isfinite(feet.x) || std::fabs(feet.x) > 50000 || std::fabs(feet.z) > 50000) continue;
+        if (!dayz_camera::finite(feet) || std::fabs(feet.x) > 50000 || std::fabs(feet.z) > 50000) {
+            ++counts.invalidPosition;
+            continue;
+        }
         const float dx = feet.x - me.x, dy = feet.y - me.y, dzz = feet.z - me.z;
         const float dist = std::sqrt(dx * dx + dy * dy + dzz * dzz);
-        if (dist > range) continue;
+        if (dist > range) { ++counts.outOfRange; continue; }
         const float height = ent.kind == 3 ? 1.0f : ent.kind == 4 ? 2.0f : dz::kHeight;
         const float aspect = ent.kind == 3 ? 1.3f : ent.kind == 4 ? 2.2f : 0.45f;
         const Vec3 top{feet.x, feet.y + height, feet.z};
-        float tx, ty, fx, fy;
-        if (!dz::toScreen(view, top, w, h, tx, ty) || !dz::toScreen(view, feet, w, h, fx, fy)) continue;
-        const float bh = fy - ty;
-        if (bh < 2) continue;
-        const float bw = bh * aspect;
+        float tx = 0, ty = 0, fx = 0, fy = 0;
+        const bool headProjected = dz::toScreen(view, top, w, h, tx, ty);
+        const bool feetProjected = dz::toScreen(view, feet, w, h, fx, fy);
         Ent e{};
         e.pos = top;
         e.feet = feet;
         static const char* const kDefault[] = {"", "survivor", "zombie", "animal", "vehicle"};
         e.name = !ent.name.empty() ? ent.name : kDefault[std::clamp(ent.kind, 0, 4)];
-        Box b{gView.left + tx - bw / 2, gView.top + ty, bw, bh, e, dist, ent.held, !friends::contains(e.name), Skeleton{}};
+        Box b{0, 0, 0, 0, e, dist, ent.held, !friends::contains(e.name), Skeleton{}};
         b.kind = ent.kind;
         b.health = ent.health;
         b.id = ent.ptr;
+        overlay_skeleton::Bounds body;
         if (ent.hasBones) {
             if (preview && ent.kind == 1 && b.enemy && (!gDzLeadTarget || gDzLeadTarget == ent.ptr) &&
                 dayz_camera::fresh(std::min(ent.jointsUs, ent.rootUs), nowUs, trigger_geometry::kPoseMaxAgeUs)) {
@@ -2593,14 +2601,41 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
                     }
                 }
             }
-            for (int j = 0; j < DJ_Count; ++j) {
+            const bool drawPose = overlay_skeleton::freshPose(ent.jointsUs, nowUs, dz::kBoneMidUs);
+            const auto nan = Vec3{NAN, NAN, NAN};
+            const bool verifiedRig = gDzUseIdentityRoster && ent.kind == 1;
+            Vec3 leftHip = drawPose ? (verifiedRig ? ent.overlayHips[0] : ent.joints[DJ_LHip]) : nan;
+            Vec3 rightHip = drawPose ? (verifiedRig ? ent.overlayHips[1] : ent.joints[DJ_RHip]) : nan;
+            if (overlay_skeleton::crossedHips(leftHip, rightHip, ent.joints[DJ_LKnee], ent.joints[DJ_RKnee],
+                    ent.joints[DJ_LSh], ent.joints[DJ_RSh])) std::swap(leftHip, rightHip);
+            if (!overlay_skeleton::visibleHip(leftHip, ent.feet, ent.joints[DJ_LFoot], ent.joints[DJ_Spine])) leftHip = nan;
+            if (!overlay_skeleton::visibleHip(rightHip, ent.feet, ent.joints[DJ_RFoot], ent.joints[DJ_Spine])) rightHip = nan;
+            const bool leftOnRight = overlay_skeleton::hipOnOtherSide(leftHip, ent.joints[DJ_Spine],
+                ent.joints[DJ_LKnee], ent.joints[DJ_RKnee], ent.joints[DJ_LSh], ent.joints[DJ_RSh]);
+            const bool rightOnLeft = overlay_skeleton::hipOnOtherSide(rightHip, ent.joints[DJ_Spine],
+                ent.joints[DJ_RKnee], ent.joints[DJ_LKnee], ent.joints[DJ_RSh], ent.joints[DJ_LSh]);
+            if (leftOnRight && !dayz_camera::finite(rightHip)) std::swap(leftHip, rightHip);
+            else if (rightOnLeft && !dayz_camera::finite(leftHip)) std::swap(leftHip, rightHip);
+            else {
+                if (leftOnRight) leftHip = nan;
+                if (rightOnLeft) rightHip = nan;
+            }
+            for (int j = 0; drawPose && j < DJ_Count; ++j) {
+                Vec3 joint = ent.joints[j];
+                if (j == DJ_LHip) joint = leftHip;
+                if (j == DJ_RHip) joint = rightHip;
+                if (j == DJ_LKnee && !overlay_skeleton::visibleKnee(joint, ent.joints[DJ_LFoot])) joint = nan;
+                if (j == DJ_RKnee && !overlay_skeleton::visibleKnee(joint, ent.joints[DJ_RFoot])) joint = nan;
+                if ((j == DJ_LHip || j == DJ_RHip || j == DJ_LKnee || j == DJ_RKnee) &&
+                    !dayz_camera::finite(joint) && dayz_camera::finite(ent.joints[j])) ++counts.rejectedLegPoints;
+                if (j == DJ_Pelvis &&
+                    !overlay_skeleton::pelvis(leftHip, rightHip, ent.feet, joint)) continue;
+                const Vec3 jp{joint.x + lead.x, joint.y + lead.y, joint.z + lead.z};
                 float jx, jy;
-                const Vec3 jp{ent.joints[j].x + lead.x, ent.joints[j].y + lead.y, ent.joints[j].z + lead.z};
-                if (std::isfinite(ent.joints[j].x) && dz::toScreen(view, jp, w, h, jx, jy)) {
+                if (dayz_camera::finite(joint) && dz::toScreen(view, jp, w, h, jx, jy)) {
                     b.skel.pt[j] = {LONG(gView.left + jx), LONG(gView.top + jy)};
                     b.skel.ok[j] = true;
-                } else {
-                    b.skel.ok[j] = false;
+                    body.add(jx, jy);
                 }
             }
             if (b.skel.ok[DJ_Head] && b.skel.ok[DJ_Neck]) {
@@ -2609,25 +2644,33 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
                     {ent.joints[DJ_Neck].x+lead.x,ent.joints[DJ_Neck].y+lead.y,ent.joints[DJ_Neck].z+lead.z});
                 b.skel.head=trigger_geometry::projectDisc(view,{float(gView.left),float(gView.top),float(gView.right),float(gView.bottom)},shape.center,shape.radius);
             }
-            {
-                float jx0 = 1e9f, jy0 = 1e9f, jx1 = -1e9f, jy1 = -1e9f;
-                int jn = 0;
-                for (int j = 0; j < DJ_Count; ++j) {
-                    if (!b.skel.ok[j]) continue;
-                    jx0 = std::min(jx0, (float)b.skel.pt[j].x);
-                    jx1 = std::max(jx1, (float)b.skel.pt[j].x);
-                    jy0 = std::min(jy0, (float)b.skel.pt[j].y);
-                    jy1 = std::max(jy1, (float)b.skel.pt[j].y);
-                    ++jn;
-                }
-                if (jn >= 6) {
-                    const float jh = jy1 - jy0;
-                    const float padX = std::max(4.0f, jh * 0.12f), padY = std::max(3.0f, jh * 0.06f);
-                    b.x = jx0 - padX;
-                    b.y = jy0 - padY;
-                    b.w = (jx1 - jx0) + 2 * padX;
-                    b.h = jh + 2 * padY;
-                }
+        }
+        if (body.points >= 2 && body.intersects(w, h)) {
+            const float bh = body.bottom - body.top;
+            const float padX = std::max(4.f, bh * .12f), padY = std::max(3.f, bh * .06f);
+            b.x = gView.left + body.left - padX;
+            b.y = gView.top + body.top - padY;
+            b.w = body.right - body.left + 2 * padX;
+            b.h = bh + 2 * padY;
+        } else {
+            overlay_skeleton::Bounds approximate;
+            if (headProjected) approximate.add(tx, ty);
+            if (feetProjected) approximate.add(fx, fy);
+            const float bh = fy - ty;
+            if (headProjected && feetProjected && bh >= 2 && approximate.intersects(w, h)) {
+                const float bw = bh * aspect;
+                b.x = gView.left + tx - bw / 2;
+                b.y = gView.top + ty;
+                b.w = bw;
+                b.h = bh;
+            } else {
+                if (!body.intersects(w, h) && !approximate.intersects(w, h)) { ++counts.offscreen; continue; }
+                const auto& anchor = body.intersects(w, h) ? body : approximate;
+                b.x = gView.left + anchor.left - 3;
+                b.y = gView.top + anchor.top - 3;
+                b.w = b.h = 6;
+                b.positionOnly = true;
+                ++counts.projectedMarkers;
             }
         }
         gBoxes.push_back(b);
@@ -2654,6 +2697,7 @@ void projectDz(const DzSnap& snap, const dz::Cam& view, const Vec3& me) {
             gDzLootPts.push_back({{LONG(gView.left + sx), LONG(gView.top + sy)}, dist, it.name, it.cat});
         }
     }
+    return counts;
 }
 
 void updateDzRadar(const DzSnap& snap, const Vec3& me, const Vec3& fwd) {
@@ -2794,6 +2838,13 @@ void dzReadLoop() {
         DzSnap s;
         const char* stage = "";
         scanDayz(s, stage);
+        {
+            std::lock_guard<std::mutex> lk(gDzSnapMx);
+            gDzSnap = std::move(s);
+        }
+#ifndef HIRSCHGANGWARE_NO_DIAG
+        const uint64_t publishedAt = qpcUs();
+#endif
         gProc->maintain();
 #ifndef HIRSCHGANGWARE_NO_DIAG
         QueryPerformanceCounter(&b);
@@ -2802,11 +2853,10 @@ void dzReadLoop() {
         mx = std::max(mx, ms);
         ++n;
         {
-            static uint64_t lastDone = 0;
-            const uint64_t done = qpcUs();
+            static uint64_t lastPublishedAt = 0;
             tel::time(tel::T_SCAN, uint64_t(ms * 1000.0));
-            if (lastDone) tel::time(tel::T_SCANGAP, done - lastDone);
-            lastDone = done;
+            if (lastPublishedAt) tel::time(tel::T_SCANGAP, publishedAt - lastPublishedAt);
+            lastPublishedAt = publishedAt;
             tel::count(tel::C_SCANS);
             if (std::strcmp(stage, "ok") != 0) tel::count(tel::C_SCANS_BAD);
         }
@@ -2815,10 +2865,6 @@ void dzReadLoop() {
             lastStage = stage;
         }
 #endif
-        {
-            std::lock_guard<std::mutex> lk(gDzSnapMx);
-            gDzSnap = std::move(s);
-        }
 #ifndef HIRSCHGANGWARE_NO_DIAG
         if (t - lastStat >= 1000) {
             gReadAvgMs = sum / std::max(1, n);
@@ -2828,15 +2874,30 @@ void dzReadLoop() {
             lastStat = t;
         }
         if (t - lastLog >= 2000) {
-            std::lock_guard<std::mutex> lk(gDzSnapMx);
-            size_t rigged = 0, fallback = 0;
-            for (const DzSnap::E& e : gDzSnap.ents) {
-                if (e.kind != 1 && e.kind != 2) continue;
-                (e.hasBones ? rigged : fallback)++;
+            size_t slots, targets, drawable, lootItems, lootSlots;
+            int dead;
+            size_t rigged = 0, fallback = 0, freshPlayers = 0, stalePlayers = 0, missingPlayers = 0;
+            const uint64_t sampledNow = qpcUs();
+            {
+                std::lock_guard<std::mutex> lk(gDzSnapMx);
+                slots = gDzSnap.slots;
+                targets = gDzSnap.targets;
+                drawable = gDzSnap.ents.size();
+                lootItems = gDzSnap.loot ? gDzSnap.loot->size() : 0;
+                lootSlots = gDzSnap.lootSlots;
+                dead = gDzSnap.dead;
+                for (const DzSnap::E& e : gDzSnap.ents) {
+                    if (e.kind != 1 && e.kind != 2) continue;
+                    (e.hasBones ? rigged : fallback)++;
+                    if (e.kind != 1) continue;
+                    if (!e.hasBones) ++missingPlayers;
+                    else if (overlay_skeleton::freshPose(e.jointsUs, sampledNow, dz::kBoneMidUs)) ++freshPlayers;
+                    else ++stalePlayers;
+                }
             }
-            logLine("[log] DayZ: %zu slots, %zu targets, %zu drawable, %d dead, loot %zu/%zu, bones %zu real / %zu fallback",
-                    gDzSnap.slots, gDzSnap.targets, gDzSnap.ents.size(), gDzSnap.dead, gDzSnap.loot ? gDzSnap.loot->size() : 0, gDzSnap.lootSlots,
-                    rigged, fallback);
+            logLine("[log] DayZ: %zu slots, %zu targets, %zu drawable, %d dead, loot %zu/%zu, bones %zu present / %zu missing; players %zu fresh / %zu stale / %zu missing",
+                    slots, targets, drawable, dead, lootItems, lootSlots,
+                    rigged, fallback, freshPlayers, stalePlayers, missingPlayers);
             lastLog = t;
         }
 #endif
@@ -3193,16 +3254,32 @@ bool drawDayzFrame() {
         dayz_camera::fresh(cs.tUs, nowUs, dayz_camera::kProjectionMaxAgeUs);
     const dayz_camera::VisualProjection currentVisual{cs.world,cs.source,cs.tUs,cs.c.px,cs.c.py,
         gView.left,gView.top,gView.right,gView.bottom};
-    const bool holdingVisual = !gotCam && haveViewport && sameWorld &&
+    const bool missingWorldDrawables = snap.missingEntityTable && snap.ents.empty();
+    const bool canHoldVisual = haveViewport && sameWorld &&
         gDzVisualProjection.canHold(currentVisual,nowUs);
+    bool holdingVisual = (!gotCam || missingWorldDrawables) && canHoldVisual;
+    DrawCounts frameCounts;
     if (gotCam) {
         const dz::Cam view = dzViewCam(cs, nowUs);
         projectDzTrigger(snap, cs.c, me, nowUs);
         const float ccx = crosshair::center(gView.left, gView.right);
         const float ccy = crosshair::center(gView.top, gView.bottom);
         trigger::update(gDzTriggerRegions, ccx, ccy, cs.tUs);
-        projectDz(snap, view, me);
-        gDzVisualProjection = currentVisual;
+        if (!holdingVisual) {
+            static std::vector<Box> previousBoxes;
+            if (canHoldVisual) gBoxes.swap(previousBoxes);
+            frameCounts = projectDz(snap, view, me);
+            const bool missingPositions = gBoxes.empty() && frameCounts.invalidPosition && !frameCounts.offscreen && !frameCounts.outOfRange;
+            if (canHoldVisual && missingPositions && !previousBoxes.empty()) {
+                gBoxes.swap(previousBoxes);
+                holdingVisual = true;
+            } else {
+                // Empty frames based on unreadable data cannot extend the hold.
+                gDzVisualProjection = missingWorldDrawables || missingPositions ?
+                    dayz_camera::VisualProjection{} : currentVisual;
+            }
+            previousBoxes.clear();
+        }
 #ifndef HIRSCHGANGWARE_NO_DIAG
         static RECT lastView{};
         if (!EqualRect(&lastView, &gView)) {
@@ -3246,6 +3323,28 @@ bool drawDayzFrame() {
                 const Vec3& p0 = snap.dbgBones[0];
                 logLine("[log] bones: kind %d, %zu read, %zu on-screen, bone0 %.2f %.2f %.2f", snap.dbgKind,
                         snap.dbgBones.size(), gDzDbgBones.size(), p0.x, p0.y, p0.z);
+                const auto entity = std::find_if(snap.ents.begin(), snap.ents.end(),
+                    [&](const auto& entry) { return entry.ptr == snap.dbgEntity; });
+                const auto box = std::find_if(gBoxes.begin(), gBoxes.end(),
+                    [&](const auto& entry) { return entry.id == snap.dbgEntity; });
+                if (entity != snap.ents.end() && entity->hasBones && box != gBoxes.end()) {
+                    logLine("[pose-reference] kind=%d range=%.1f poseUs=%llu rootUs=%llu cameraUs=%llu lens=%.5f,%.5f",
+                            entity->kind, box->dist, static_cast<unsigned long long>(entity->jointsUs),
+                            static_cast<unsigned long long>(entity->rootUs), static_cast<unsigned long long>(cs.tUs),
+                            cs.c.px, cs.c.py);
+                    if (snap.dbgTransform) {
+                        const auto& m = *snap.dbgTransform;
+                        logLine("[pose-reference] transform %.5f %.5f %.5f / %.5f %.5f %.5f / %.5f %.5f %.5f / %.5f %.5f %.5f",
+                                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11]);
+                    }
+                    const int* indices = entity->kind == 1 ? dz::kBonePlayer : dz::kBoneInfected;
+                    for (const int joint : {DJ_Head, DJ_Pelvis, DJ_LHip, DJ_RHip, DJ_LKnee, DJ_RKnee, DJ_LFoot, DJ_RFoot}) {
+                        const Vec3 raw = entity->joints[joint];
+                        const POINT pixel = box->skel.pt[joint];
+                        logLine("[pose-reference] joint=%d index=%d world=%.4f,%.4f,%.4f projected=%d pixel=%ld,%ld",
+                                joint, indices[joint], raw.x, raw.y, raw.z, int(box->skel.ok[joint]), pixel.x, pixel.y);
+                    }
+                }
                 lastBoneLog = t;
             }
         }
@@ -3300,14 +3399,19 @@ bool drawDayzFrame() {
     }
 #ifndef HIRSCHGANGWARE_NO_DIAG
     static ULONGLONG lastRlog = lastFps;
-    static unsigned projectionMisses = 0, heldVisualFrames = 0, peakAgeUs = 0;
+    static unsigned projectionMisses = 0, heldVisualFrames = 0, entityTableMisses = 0, peakAgeUs = 0;
     projectionMisses += !gotCam;
     heldVisualFrames += holdingVisual;
+    entityTableMisses += missingWorldDrawables;
     if (gotCam) peakAgeUs = std::max(peakAgeUs, unsigned(nowUs - cs.tUs));
     if (now - lastRlog >= 2000) {
-        logLine("[log] render: %d fps, cam %.2f ms, paint %.2f ms, %d boxes; projection misses=%u visual holds=%u peak age=%.2f ms regions=%u",
-                gFps, gDzCamMs.load(), gPaintMs, int(gBoxes.size()), projectionMisses, heldVisualFrames, peakAgeUs / 1000.0, trigger::live().regionCount);
-        projectionMisses = heldVisualFrames = peakAgeUs = 0;
+        logLine("[log] render: %d fps, cam %.2f ms, paint %.2f ms, %d boxes; projection misses=%u entity-table misses=%u visual holds=%u peak age=%.2f ms regions=%u",
+                gFps, gDzCamMs.load(), gPaintMs, int(gBoxes.size()), projectionMisses, entityTableMisses, heldVisualFrames,
+                peakAgeUs / 1000.0, trigger::live().regionCount);
+        logLine("[frame] captured=%zu projected=%zu invalidPosition=%zu outOfRange=%zu offscreen=%zu pointMarkers=%zu rejectedLegPoints=%zu",
+                snap.ents.size(), gBoxes.size(), frameCounts.invalidPosition, frameCounts.outOfRange,
+                frameCounts.offscreen, frameCounts.projectedMarkers, frameCounts.rejectedLegPoints);
+        projectionMisses = heldVisualFrames = entityTableMisses = peakAgeUs = 0;
         lastRlog = now;
     }
 #endif
@@ -3630,7 +3734,15 @@ void drawScene(Canvas& cv) {
         cv.text(fps, {gOutputView.left + 6, gOutputView.top + 6, gOutputView.right, gOutputView.top + 26}, RGB(255, 220, 80), DT_LEFT | DT_TOP);
     }
     for (const auto& b : gBoxes) {
-        const bool realBones = b.skel.ok[DJ_Pelvis] && b.skel.ok[DJ_Neck];
+        const Skeleton& s = b.skel;
+        const auto present = [&](int joint) { return s.ok[joint] ? joint : -1; };
+        const auto leg = [&](int hip) {
+            return overlay_skeleton::upperLeg(present(DJ_Pelvis), present(DJ_Spine), present(hip));
+        };
+        const auto left = leg(DJ_LHip), right = leg(DJ_RHip);
+        const bool realBones = left.valid() || right.valid() ||
+            std::any_of(std::begin(dz::kDzSkelBones), std::end(dz::kDzSkelBones),
+                [&](const auto& bone) { return s.ok[bone.first] && s.ok[bone.second]; });
         if (!policy.entity(b.kind, realBones)) continue;
         const COLORREF col = b.kind == 1 && b.enemy ? gSettings.enemyColor : dzKindColor(b.kind, b.enemy);
         const auto caption = [&](const char* text, const RECT& bounds, UINT align) {
@@ -3663,31 +3775,24 @@ void drawScene(Canvas& cv) {
             draw();
         };
         if (policy.extras() && opt.box) outlined([&] { cv.rect(l, t, r, btm); });
+        if (policy.positionMarker(opt.skeleton, realBones)) outlined([&] {
+            const int x = l + (r - l) / 2, y = b.positionOnly ? t + 3 : btm - 3;
+            cv.ellipse(x - 3, y - 3, x + 3, y + 3);
+        });
         if (policy.skeleton(opt.skeleton) && realBones) {
-            const Skeleton& s = b.skel;
             outlined([&] {
                 for (const auto& bone : dz::kDzSkelBones) {
                     if (!s.ok[bone.first] || !s.ok[bone.second]) continue;
                     cv.line(s.pt[bone.first].x, s.pt[bone.first].y, s.pt[bone.second].x, s.pt[bone.second].y);
+                }
+                for (const auto leg : {left, right}) {
+                    if (leg.valid()) cv.line(s.pt[leg.base].x, s.pt[leg.base].y, s.pt[leg.thigh].x, s.pt[leg.thigh].y);
                 }
             });
             if (s.head.valid && s.ok[DJ_Head]) {
                 cv.pen(col,1);
                 cv.ellipseF(s.head.x,s.head.y,s.head.rx,s.head.ry);
             }
-        } else if (policy.skeleton(opt.skeleton)) {
-            const int bw = r - l, bh = btm - t;
-            auto px = [&](int j) { return POINT{LONG(l + kStick[j].nx * bw), LONG(t + kStick[j].ny * bh)}; };
-            const int hr = std::max(2, bw / 6);
-            outlined([&] {
-                for (const auto& bone : kStickBones) {
-                    const POINT a = px(bone.first), c = px(bone.second);
-                    cv.line(a.x, a.y, c.x, c.y);
-                }
-                POINT hd = px(0);
-                hd.y += hr;
-                cv.ellipse(hd.x - hr, hd.y - hr, hd.x + hr, hd.y + hr);
-            });
         }
 
         if (!policy.extras()) {
@@ -3893,6 +3998,8 @@ void stopEsp() {
     gDzEntHeld.clear();
     gDzItemName.clear();
     gDzRoster.clear();
+    gDzUseIdentityRoster = false;
+    gDzRosterClient = {};
     gDzEntNetId.clear();
     gDzRadar = DzRadar{};
     {
@@ -4584,6 +4691,18 @@ LRESULT CALLBACK ctlProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         gCancel.reset();
         logLine("[+] attached: pid %lu, base 0x%llX. END quits.", static_cast<unsigned long>(gProc->pid()),
                 static_cast<unsigned long long>(gProc->module().base));
+        const auto& module = gProc->module();
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 header{};
+        gDzUseIdentityRoster = false;
+        if (gProc->read(module.base, dos) && dos.e_magic == IMAGE_DOS_SIGNATURE &&
+            dos.e_lfanew > 0 && size_t(dos.e_lfanew) + sizeof header <= module.size &&
+            gProc->read(module.base + dos.e_lfanew, header) && header.Signature == IMAGE_NT_SIGNATURE) {
+            gDzUseIdentityRoster = header.FileHeader.TimeDateStamp == 0x6B042880 &&
+                header.OptionalHeader.SizeOfImage == 0x04BC7000 && header.OptionalHeader.CheckSum == 0x018C3F44;
+            logLine("[game-image] PE timestamp=%08lX image size=%08lX checksum=%08lX",
+                    header.FileHeader.TimeDateStamp, header.OptionalHeader.SizeOfImage, header.OptionalHeader.CheckSum);
+        }
         gRun = Run::Running;
         if (!createOverlay()) {
             logLine("[-] could not create the overlay window");

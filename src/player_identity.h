@@ -34,8 +34,10 @@ inline std::string text(const uint8_t* bytes, size_t capacity) {
     return std::string(reinterpret_cast<const char*>(bytes), n);
 }
 
-using Names = std::unordered_map<uint32_t, std::string>;
-inline void insert(Names& names, std::unordered_set<uint32_t>& conflicts, uint32_t id, const std::string& name) {
+template<class Key> using NameMap = std::unordered_map<Key, std::string>;
+using Names = NameMap<uint32_t>;
+template<class Key>
+void insert(NameMap<Key>& names, std::unordered_set<Key>& conflicts, Key id, const std::string& name) {
     if (!id || name.empty() || conflicts.count(id)) return;
     const auto inserted = names.emplace(id, name);
     if (!inserted.second && inserted.first->second != name) {
@@ -49,19 +51,37 @@ inline std::string key(std::string name) {
     return name;
 }
 
+struct ResolveCounts {
+    size_t references = 0, inRoster = 0, sharedIdentity = 0, sharedName = 0;
+};
+
 // Multiple entity claims and repeated names are ambiguous, including the local player.
-inline std::unordered_map<uint64_t, std::string> resolve(
-        const Names& roster, const std::unordered_map<uint64_t, uint32_t>& entities) {
-    std::unordered_map<uint32_t, unsigned> claims;
+template<class Key = uint32_t>
+std::unordered_map<uint64_t, std::string> resolve(
+        const NameMap<Key>& roster, const std::unordered_map<uint64_t, Key>& entities, ResolveCounts* counts = nullptr) {
+    if (counts) *counts = {};
+    std::unordered_map<Key, unsigned> claims;
     std::unordered_map<std::string, unsigned> names;
     for (const auto& entry : roster) ++names[key(entry.second)];
     for (const auto& entry : entities) if (entry.second) ++claims[entry.second];
     std::unordered_map<uint64_t, std::string> result;
     for (const auto& entry : entities) {
+        if (!entry.second) continue;
+        if (counts) ++counts->references;
         const auto found = roster.find(entry.second);
-        if (found != roster.end() && claims[entry.second] == 1 && names[key(found->second)] == 1)
-            result.emplace(entry.first, found->second);
+        if (found == roster.end()) continue;
+        if (counts) ++counts->inRoster;
+        if (claims[entry.second] != 1) {
+            if (counts) ++counts->sharedIdentity;
+            continue;
+        }
+        if (names[key(found->second)] != 1) {
+            if (counts) ++counts->sharedName;
+            continue;
+        }
+        result.emplace(entry.first, found->second);
     }
     return result;
 }
+
 }

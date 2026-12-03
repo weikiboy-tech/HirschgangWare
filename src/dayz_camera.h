@@ -58,7 +58,7 @@ inline bool fresh(uint64_t stamp, uint64_t now, uint64_t maxAge) {
 
 // Drawing can retain the previous projection across a brief DMA stall.
 // Input and targeting still use kProjectionMaxAgeUs.
-constexpr uint64_t kVisualHoldMaxAgeUs = 120000;
+constexpr uint64_t kVisualHoldMaxAgeUs = 200000;
 struct VisualProjection {
     uint64_t world=0, source=0, at=0;
     float lensX=0, lensY=0;
@@ -68,7 +68,7 @@ struct VisualProjection {
         return world && source && world==current.world && source==current.source &&
             lensX==current.lensX && lensY==current.lensY &&
             left==current.left && top==current.top && right==current.right && bottom==current.bottom &&
-            current.at>=at && current.at<=now && fresh(at,now,kVisualHoldMaxAgeUs);
+            (!current.at || (current.at>=at && current.at<=now)) && fresh(at,now,kVisualHoldMaxAgeUs);
     }
 };
 
